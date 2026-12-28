@@ -59,23 +59,46 @@ Headers expose only the functions needed across module boundaries.
 
 ## Compilation and Execution
 
-From the P4 directory, you can compile using:
+Build with a C compiler, pthreads and OpenSSL 3 development headers
+(Ubuntu: `libssl-dev`). Integration tests also use the OpenSSL CLI.
 
 ```bash
 make
+mkdir -p files
+./nfsd 15000 files server.pem server.key client-ca.pem access.conf
 ```
 
-The build compiles all server modules together. Both source and header changes
-trigger a rebuild. The executable name and command-line arguments are unchanged.
+### Access control
 
-To launch the server:
+TLS 1.3 is required. Plain TCP clients must upgrade; the five application
+frames are unchanged. Give each client a unique client-auth certificate
+signed by the configured client CA. Clients must verify the server's
+certificate chain and hostname/IP against its subject alternative names.
+Keep the server key, CA material and policy **outside** the exported directory.
+Run as an unprivileged account and restrict the server key to that account.
+
+[access.c](./access.c) checks the client chain and matches the leaf certificate's
+SHA-256 fingerprint to a local identity. The policy contains one line per
+identity: name (1–64 letters, digits, dots, underscores or hyphens), role
+(`reader` or `writer`) and 64 hexadecimal digits, separated by whitespace.
+No comments or blank lines. Empty/malformed policies and duplicate names
+or fingerprints prevent startup. For example, with issued certificates:
 
 ```bash
-mkdir -p files
-./nfsd 15000 files
+openssl x509 -in alice.pem -noout -fingerprint -sha256
 ```
 
-The server accepts exactly two command-line arguments: a port number between 1 and 65535 and a path to an existing directory.
+Remove the label and colons from the result and put the digits after
+`alice reader ` on one line. Use `bob writer ` with Bob's own fingerprint.
+Restart after policy changes, revocation or certificate renewal; stopping
+the old server closes existing sessions. No live reload.
+
+Both roles can list and read the entire export and close their own handles.
+Only writers may create or overwrite files. Missing or unlisted certificates
+are disconnected before request processing. Authentication and permission
+decisions go to stderr; open filenames are hex encoded. Decisions are not
+confirmation that a filesystem operation succeeded. A handshake has a
+five-second deadline and consumes one of the existing worker slots.
 
 The server creates a listening TCP socket on the specified port and processes incoming client connections. The directory argument determines where files are read and written.
 
@@ -87,9 +110,9 @@ The server continues running and accepting connections until terminated or a fat
 
 The implementation uses three main structures:
 
-**Server:** Stores the listening socket, pinned directory descriptor, linked list of active clients, mutex, condition variable, active-worker count, and global open-file count. The startup function receives the port and directory path as arguments.
+**Server:** Stores the listening socket, pinned directory descriptor, linked list of active clients, mutex, condition variable, active-worker count, and global open-file count. The startup function receives the port, directory path and immutable access configuration.
 
-**Client:** Stores the nonblocking socket descriptor, bounded receive buffer, receive deadline, and linked list and count of open files.
+**Client:** Stores the TLS session, verified identity, the nonblocking socket descriptor, bounded receive buffer, receive deadline, and linked list and count of open files.
 
 **OpenFile:** Stores the client-assigned file descriptor, actual POSIX file descriptor, filename, device/inode identity, access mode, and pointer to the next open-file record.
 
@@ -198,7 +221,7 @@ Nonblocking client sockets use `poll()` with absolute `CLOCK_MONOTONIC` deadline
 - Request assembly: 15 seconds from its first byte received by the application. Additional bytes do not extend the deadline. Buffered pipelined tails retain their arrival deadline.
 - Response transmission: 15 seconds shared by the header, body, and trailing delimiter. Partial sends do not extend it.
 
-A timeout closes the connection and releases its file claims. A partial response is not followed by an error frame. Socket deadlines do not interrupt filesystem operations blocked on unhealthy storage. These changes do not add authentication or encryption.
+A timeout closes the connection and releases its file claims. A partial response is not followed by an error frame. Socket deadlines do not interrupt filesystem operations blocked on unhealthy storage. TLS uses the same nonblocking deadlines.
 
 ## Testing Strategy
 
@@ -206,7 +229,7 @@ Testing uses a standalone C parser suite and three Python 3 integration suites:
 single-client functionality, concurrency, and hardening. The integration scripts
 exercise the executable over TCP and do not depend on its internal module layout.
 
-All scripts use Python standard-library modules. They automatically create temporary directories and files, select a local TCP port, launch `nfsd` as a subprocess, and clean up afterward.
+The integration suites use standard-library Python modules and [test_tls.py](./test_tls.py) to generate ephemeral certificates with the OpenSSL CLI. They automatically create temporary directories and files, select a local TCP port, launch `nfsd` as a subprocess, and clean up afterward.
 
 The server does not need to be started manually before running the tests. Run all suites with:
 
@@ -287,7 +310,7 @@ make nfsd nfsd_test_timeouts
 python3 hardening_tests.py ./nfsd ./nfsd_test_timeouts
 ```
 
-The 16 hardening tests cover symlinks, FIFOs and directories, invalid and unterminated fields, hard-link exclusion before truncation, pinned-directory behavior, independent listing offsets, exact and oversized request limits, maximum-size pipelined writes, listing limits, file and connection exhaustion, slot reuse, and timeout cleanup. Complete buffered requests remain valid while earlier responses send, even if the total exceeds the request-assembly deadline.
+The hardening tests cover authentication, reader restrictions, handshake deadlines, symlinks, FIFOs and directories, invalid and unterminated fields, hard-link exclusion before truncation, pinned-directory behavior, independent listing offsets, exact and oversized request limits, maximum-size pipelined writes, listing limits, file and connection exhaustion, slot reuse, and timeout cleanup. Complete buffered requests remain valid while earlier responses send, even if the total exceeds the request-assembly deadline.
 
 The separate `nfsd_test_timeouts` executable uses a 2.5-second idle timeout and 0.8-second request/response timeouts. Production defaults remain 60/15/15 seconds. Tests exercise incomplete headers, incomplete WRITE bodies with continuing trickle traffic, pipelined partial tails, and responses stalled by a client that stops reading.
 
@@ -302,12 +325,13 @@ The implementation uses the error codes defined in the handout.
 - `13` — File is open for reading and cannot be opened for writing
 - `14` — File is open for writing and cannot be opened again
 
+- `15` — Authenticated reader attempted a write or write-open
+
 Errors are communicated to clients using `ER|code|`.
 
 ## Extra Notes
 - The server supports single-component filenames within its pinned directory and does not implement recursive directory traversal.
 - Directory listings include regular files only and do not follow symlinks.
-- Authentication and user authorization was not implemented
 - There is no waiting queue for conflicting file-access requests.
 - Each admitted connection receives its own worker thread, up to 64 active workers. The operating system may impose lower resource limits.
-- The server does not implement an interactive client interface. The provided Python test programs communicate directly using TCP sockets.
+- The server does not implement an interactive client interface. The provided Python test programs communicate using TLS over TCP.

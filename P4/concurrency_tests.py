@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import queue
 import socket
+import test_tls
 import subprocess
 import sys
 import tempfile
@@ -17,8 +18,8 @@ def port_candidate():
 
 
 class Conn:
-    def __init__(self, port, timeout=3):
-        self.sock = socket.create_connection(('127.0.0.1', port), timeout=timeout)
+    def __init__(self, port, timeout=3, identity="writer"):
+        self.sock = test_tls.connect(('127.0.0.1', port), timeout, identity)
         self.sock.settimeout(timeout)
 
     def send(self, content):
@@ -81,7 +82,7 @@ def main():
         (root / 'other.txt').write_bytes(b'ABCDE')
         (root / 'big.bin').write_bytes(b'z' * (4 * 1024 * 1024))
         port = port_candidate()
-        proc = subprocess.Popen([binary, str(port), str(root)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        proc = subprocess.Popen([binary, str(port), str(root), *test_tls.server_args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             # Wait only for local service startup. This is bounded by a short deadline.
             for _ in range(100):

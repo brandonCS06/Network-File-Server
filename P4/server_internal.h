@@ -1,6 +1,7 @@
 #ifndef NFSD_SERVER_INTERNAL_H
 #define NFSD_SERVER_INTERNAL_H
 
+#include "access.h"
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -16,6 +17,8 @@ struct OpenFile;
  */
 struct Client {
     int socket_fd;
+    SSL *tls;
+    const struct Identity *identity;
 
     unsigned char *recv_buffer;
     size_t recv_len;
@@ -31,6 +34,7 @@ struct Client {
 
 
 struct Server {
+    const struct Access *access;
     int listen_fd;
     int root_fd;
     size_t open_file_count;

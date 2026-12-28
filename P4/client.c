@@ -94,7 +94,7 @@ static int processBufferedRequests(struct Server *server, struct Client *client)
         }
         else if (status == FRAME_BAD)
         {
-            (void)sendError(client->socket_fd, "01");
+            (void)sendError(client->tls, "01");
             return -1; // Close the connection
         }
 
@@ -103,7 +103,7 @@ static int processBufferedRequests(struct Server *server, struct Client *client)
 
         if(parseRequest(client->recv_buffer, message_length, &request) < 0)
         {
-            (void)sendError(client->socket_fd, "01");
+            (void)sendError(client->tls, "01");
             return -1; // Close the connection
         }
         else
@@ -136,30 +136,14 @@ int handleClient(struct Server *server, struct Client *client)
     // Loop to read from the client
     while(1)
     {
-        if (waitForSocket(client->socket_fd, POLLIN, client->receive_deadline) < 0)
-            return -1;
         size_t room = MAX_FRAME_BYTES - client->recv_len;
         if (room == 0)
             return -1;
         size_t amount = room < sizeof(buffer) ? room : sizeof(buffer);
-        ssize_t bytesRead = recv(client->socket_fd, buffer, amount, 0);
+        ssize_t bytesRead = readTLS(client->tls, buffer, amount, client->receive_deadline);
 
-        // Check for errors in read
-        if(bytesRead == 0)
-        {
-            printf("Client disconnected\n");
-            return 0;
-        }
-
-        if(bytesRead < 0)
-        {
-            if(errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-            {
-                continue;
-            }
-            perror("read");
-            return -1;
-        }
+        if (bytesRead <= 0)
+            return (int)bytesRead;
 
         client->last_receive_time = monotonicMilliseconds();
         if (client->last_receive_time >= client->receive_deadline)
@@ -185,6 +169,7 @@ int handleClient(struct Server *server, struct Client *client)
 // Function to clean up client resources
 void cleanupClient(struct Client *client)
 {
+    SSL_free(client->tls);
     if (client->socket_fd >= 0) {
         close(client->socket_fd);
         client->socket_fd = -1;

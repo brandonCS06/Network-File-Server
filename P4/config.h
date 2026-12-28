@@ -1,6 +1,10 @@
 #ifndef NFSD_CONFIG_H
 #define NFSD_CONFIG_H
 
+#ifndef HANDSHAKE_TIMEOUT_MS
+#define HANDSHAKE_TIMEOUT_MS 5000
+#endif
+
 #include <stddef.h>
 
 /* Shared resource limits; timeout macros may be overridden by test builds. */

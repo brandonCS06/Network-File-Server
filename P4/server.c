@@ -129,8 +129,21 @@ static void *clientWorker(void *arg)
     free(work);
 
     // Process requests until disconnect or error
-    int result = handleClient(server, client);
-    if (result < 0)
+    int result = -1;
+    client->tls = SSL_new(server->access->ctx);
+    if (client->tls && SSL_set_fd(client->tls, client->socket_fd) &&
+        acceptTLS(client->tls, client->receive_deadline) == 0)
+        client->identity = identifyPeer(server->access, client->tls);
+
+    if (client->identity)
+    {
+        fprintf(stderr, "auth=accepted user=%s\n", client->identity->name);
+        client->receive_deadline = monotonicMilliseconds() + IDLE_TIMEOUT_MS;
+        result = handleClient(server, client);
+    }
+    else
+        fprintf(stderr, "auth=denied\n");
+    if (client->identity && result < 0)
     {
         fprintf(stderr, "Client connection ended with an error\n");
     }
@@ -192,9 +205,9 @@ static void stopAndWaitForWorkers(struct Server *server)
     unlockServer(server);
 }
 
-int runServer(unsigned short port, const char *directory)
+int runServer(unsigned short port, const char *directory, const struct Access *access)
 {
-    struct Server server = {.listen_fd = -1, .root_fd = -1, .clients = NULL};
+    struct Server server = {.access = access, .listen_fd = -1, .root_fd = -1, .clients = NULL};
 
     //initialize mutex
     int err = pthread_mutex_init(&server.state_mutex,NULL);
@@ -308,7 +321,7 @@ int runServer(unsigned short port, const char *directory)
         }
 
         client->socket_fd = accepted_fd;
-        client->receive_deadline = monotonicMilliseconds() + IDLE_TIMEOUT_MS;
+        client->receive_deadline = monotonicMilliseconds() + HANDSHAKE_TIMEOUT_MS;
 
         // Allocate worker arguments
         struct WorkerArgs *work = malloc(sizeof(*work));

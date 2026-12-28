@@ -2,8 +2,9 @@ CC = gcc
 CFLAGS = -Wall -Wextra -g -pthread
 PYTHON ?= python3
 
-SOURCES = nfsd.c server.c client.c protocol.c net_io.c file_ops.c
-HEADERS = server.h server_internal.h client.h protocol.h net_io.h file_ops.h config.h
+LDLIBS += -lssl -lcrypto
+SOURCES = access.c nfsd.c server.c client.c protocol.c net_io.c file_ops.c
+HEADERS = access.h server.h server_internal.h client.h protocol.h net_io.h file_ops.h config.h
 
 all: nfsd
 
@@ -12,7 +13,7 @@ nfsd: $(SOURCES) $(HEADERS)
 
 # Short deadlines keep timeout tests fast without changing production defaults.
 nfsd_test_timeouts: $(SOURCES) $(HEADERS)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -DIDLE_TIMEOUT_MS=2500 -DREQUEST_TIMEOUT_MS=800 -DRESPONSE_TIMEOUT_MS=800 $(LDFLAGS) $(SOURCES) -o $@ $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DHANDSHAKE_TIMEOUT_MS=800 -DIDLE_TIMEOUT_MS=2500 -DREQUEST_TIMEOUT_MS=800 -DRESPONSE_TIMEOUT_MS=800 $(LDFLAGS) $(SOURCES) -o $@ $(LDLIBS)
 
 protocol_tests: protocol_tests.c protocol.c protocol.h config.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) protocol_tests.c protocol.c -o $@ $(LDLIBS)

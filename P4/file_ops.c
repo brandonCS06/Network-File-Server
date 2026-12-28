@@ -81,16 +81,16 @@ static int handleOpen(struct Server *server, struct Client *client, char mode, i
         filename[0] == '\0' || strlen(filename) > MAX_FILENAME_BYTES ||
         strchr(filename, '/') != NULL || strcmp(filename, ".") == 0 ||
         strcmp(filename, "..") == 0 || findOpenFile(client, client_fd) != NULL)
-        return sendError(client->socket_fd, "01");
+        return sendError(client->tls, "01");
 
     struct OpenFile *entry = calloc(1, sizeof(*entry));
     if (entry == NULL)
-        return sendError(client->socket_fd, "10");
+        return sendError(client->tls, "10");
     entry->filename = strdup(filename);
     if (entry->filename == NULL)
     {
         free(entry);
-        return sendError(client->socket_fd, "10");
+        return sendError(client->tls, "10");
     }
 
     const char *error = "10";
@@ -140,7 +140,7 @@ static int handleOpen(struct Server *server, struct Client *client, char mode, i
     client->open_file_count++;
     server->open_file_count++;
     unlockServer(server);
-    return sendOk(client->socket_fd);
+    return sendOk(client->tls);
 
 rejected:
     if (system_fd >= 0)
@@ -148,7 +148,7 @@ rejected:
     unlockServer(server);
     free(entry->filename);
     free(entry);
-    return sendError(client->socket_fd, error);
+    return sendError(client->tls, error);
 }
 
 //Process RE
@@ -158,32 +158,32 @@ static int handleRead(struct Client *client, int client_fd, size_t requested)
     struct OpenFile *file = findOpenFile(client, client_fd);
     if (file == NULL)
     {
-        return sendError(client->socket_fd, "12");
+        return sendError(client->tls, "12");
     }
 
     //make sure file was opened for reading
     if(file->mode != 'R')
     {
-        return sendError(client->socket_fd, "01");
+        return sendError(client->tls, "01");
     }
 
     //handle a request for zero bytes
     if(requested == 0)
     {
-        return sendText(client->socket_fd, NULL,0);
+        return sendText(client->tls, NULL,0);
     }
 
     //ensure requested count fits in ssize_t
     if(requested > MAX_TRANSFER_BYTES || requested > (size_t)SSIZE_MAX)
     {
-        return sendError(client->socket_fd, "01");
+        return sendError(client->tls, "01");
     }
 
     //allocate buffer for requested type
     unsigned char *buffer = malloc(requested);
     if (buffer == NULL)
     {
-        return sendError(client->socket_fd, "10");
+        return sendError(client->tls, "10");
     }
 
     //read from OS fd
@@ -200,11 +200,11 @@ static int handleRead(struct Client *client, int client_fd, size_t requested)
     if(bytesRead == -1)
     {
         free(buffer);
-        return sendError(client->socket_fd, "10");
+        return sendError(client->tls, "10");
     }
 
     //sreturn exact num of bytes read
-    int result = sendText(client->socket_fd, buffer, (size_t)bytesRead);
+    int result = sendText(client->tls, buffer, (size_t)bytesRead);
 
     free(buffer);
     return result;
@@ -218,19 +218,19 @@ static int handleWrite(struct Client *client, int client_fd, const unsigned char
 
     if(file == NULL)
     {
-        return sendError(client->socket_fd, "12");
+        return sendError(client->tls, "12");
     }
 
     //confirm writing is enabled
     if(file->mode != 'W')
     {
-        return sendError(client->socket_fd, "01");
+        return sendError(client->tls, "01");
     }
 
     //validate data pointer
     if(length > MAX_TRANSFER_BYTES || (length > 0 && data == NULL))
     {
-        return sendError(client->socket_fd,"01");
+        return sendError(client->tls,"01");
     }
 
     //track how many bytes have been written
@@ -257,13 +257,13 @@ static int handleWrite(struct Client *client, int client_fd, const unsigned char
 
         if(bytesWritten <= 0)
         {
-            return sendError(client->socket_fd, "10");
+            return sendError(client->tls, "10");
         }
 
         totalWritten += (size_t)bytesWritten;
     }
 
-    return sendOk(client->socket_fd);
+    return sendOk(client->tls);
 }
 
 //Process CL
@@ -283,7 +283,7 @@ static int handleClose(struct Server *server, struct Client *client, int client_
     if (*current == NULL)
     {
         unlockServer(server);
-        return sendError(client->socket_fd, "12");
+        return sendError(client->tls, "12");
     }
 
     struct OpenFile *entry = *current;
@@ -304,10 +304,10 @@ static int handleClose(struct Server *server, struct Client *client, int client_
     // Send response outside the critical section
     if (closeResult == -1)
     {
-        return sendError(client->socket_fd, "10");
+        return sendError(client->tls, "10");
     }
 
-    return sendOk(client->socket_fd);
+    return sendOk(client->tls);
 }
 
 //	Close files when a client disconnects
@@ -383,12 +383,12 @@ static int handleList(struct Server *server, struct Client *client)
     /* A fresh open description gives each listing its own directory offset. */
     int directory_fd = openat(server->root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory_fd < 0)
-        return sendError(client->socket_fd, "10");
+        return sendError(client->tls, "10");
     DIR *dir = fdopendir(directory_fd);
     if (dir == NULL)
     {
         close(directory_fd);
-        return sendError(client->socket_fd, "10");
+        return sendError(client->tls, "10");
     }
 
     char *listing = NULL;
@@ -448,9 +448,9 @@ static int handleList(struct Server *server, struct Client *client)
 
     int result;
     if (failed)
-        result = sendError(client->socket_fd, "10");
+        result = sendError(client->tls, "10");
     else
-        result = sendText(client->socket_fd,(const unsigned char *)listing, listing_len);
+        result = sendText(client->tls,(const unsigned char *)listing, listing_len);
 
     free(listing);
     return result;
@@ -459,7 +459,36 @@ static int handleList(struct Server *server, struct Client *client)
 //	Call the appropriate handler based on the request type
 int handleRequest(struct Server *server, struct Client *client, const struct Request *request)
 {
-    //switch case to determine requested operation
+    const struct Identity *user = client->identity;
+    if (!user || (user->role != READER && user->role != WRITER))
+        return -1;
+
+    int writing = request->type == REQUEST_WRITE ||
+                  (request->type == REQUEST_OPEN && request->mode == 'W');
+    int allowed = !writing || user->role == WRITER;
+    static const char *const operations[] = {
+        [REQUEST_LIST] = "LI", [REQUEST_OPEN] = "OP", [REQUEST_READ] = "RE",
+        [REQUEST_WRITE] = "WR", [REQUEST_CLOSE] = "CL"
+    };
+    if ((unsigned)request->type >= sizeof(operations) / sizeof(*operations) ||
+        !operations[request->type])
+        return -1;
+
+    /* Hex encode untrusted filename bytes so they cannot forge log lines. */
+    char name[2 * MAX_FILENAME_BYTES + 1] = "";
+    if (request->type == REQUEST_OPEN)
+    {
+        if (request->filename_len > MAX_FILENAME_BYTES)
+            return -1;
+        for (size_t i = 0; i < request->filename_len; i++)
+            snprintf(name + 2*i, 3, "%02x", request->filename[i]);
+    }
+    fprintf(stderr, "user=%s op=%s fd=%d name_hex=%s access=%s\n", user->name,
+            operations[request->type], request->client_fd, name,
+            allowed ? "allowed" : "denied");
+    if (!allowed)
+        return sendError(client->tls, "15");
+
     switch(request->type)
     {
         case REQUEST_OPEN:
@@ -467,14 +496,14 @@ int handleRequest(struct Server *server, struct Client *client, const struct Req
             // Convert the parsed filename into a C string.
             if (request->filename_len == SIZE_MAX)
             {
-                return sendError(client->socket_fd, "01");
+                return sendError(client->tls, "01");
             }
 
             char *filename = malloc(request->filename_len + 1);
 
             if (filename == NULL)
             {
-                return sendError(client->socket_fd, "10");
+                return sendError(client->tls, "10");
             }
 
             memcpy(filename, request->filename,
@@ -497,6 +526,6 @@ int handleRequest(struct Server *server, struct Client *client, const struct Req
         case REQUEST_LIST:
             return handleList(server, client);
         default:
-            return sendError(client->socket_fd, "11");
+            return sendError(client->tls, "11");
     }
 }

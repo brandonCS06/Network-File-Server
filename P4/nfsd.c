@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "server.h"
+#include "access.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -13,9 +14,9 @@
 static int parseArguments(int argc, char *argv[], unsigned short *port,
                           const char **directory)
 {
-    if(argc != 3)
+    if(argc != 7)
     {
-        fprintf(stderr, "Usage: %s <port> <directory>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <port> <directory> <server-cert> <server-key> <client-ca> <policy>\n", argv[0]);
         return -1;
     }
 
@@ -66,5 +67,10 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    return runServer(port, directory);
+    struct Access access = {0};
+    int result = EXIT_FAILURE;
+    if (loadAccess(&access, argv[3], argv[4], argv[5], argv[6]) == 0)
+        result = runServer(port, directory, &access);
+    freeAccess(&access);
+    return result;
 }

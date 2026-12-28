@@ -1,8 +1,11 @@
 """End-to-end security boundaries; run with production and short-deadline binaries."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import socket
+import ssl
+import test_tls
 import subprocess
 import sys
 import tempfile
@@ -31,7 +34,7 @@ class HardeningTests(unittest.TestCase):
         self.log = tempfile.TemporaryFile()
         self.addCleanup(self.log.close)
         self.proc = subprocess.Popen(
-            [binary, str(self.port), str(self.root)],
+            [binary, str(self.port), str(self.root), *test_tls.server_args],
             stdout=subprocess.DEVNULL, stderr=self.log,
         )
         self.addCleanup(self.stop_server)
@@ -63,8 +66,10 @@ class HardeningTests(unittest.TestCase):
     def assert_closed(self, client):
         try:
             self.assertEqual(client.sock.recv(1), b"")
-        except ConnectionResetError:
+        except (ConnectionResetError, BrokenPipeError, ssl.SSLEOFError):
             pass
+        except ssl.SSLError as error:
+            self.assertEqual(error.reason, "UNEXPECTED_EOF_WHILE_READING")
 
     def bad_frame(self, frame):
         client = self.connect()
@@ -186,14 +191,68 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(self.client.request(b"CL|0|"), (b"OK", b""))
         self.assertEqual(self.client.request(b"OP|R|32|sample|"), (b"OK", b""))
 
+    def test_timeout_handshake(self):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=2) as raw:
+            self.assertEqual(self.client.request(b"LI|")[0], b"TX")
+            self.assertEqual(raw.recv(1), b"")
+
+    def test_reader_policy(self):
+        reader = Conn(self.port, identity="reader")
+        self.addCleanup(reader.close)
+        self.assertIn(b"sample", reader.request(b"LI|")[1])
+        reader.send(b"OP|W|1|sample|OP|W|2|new|WR|1|3|abc|OP|R|1|sample|RE|1|8|CL|1|")
+        for _ in range(3):
+            self.assertEqual(reader.response(), (b"ER", b"15"))
+        self.assertEqual(reader.response(), (b"OK", b""))
+        self.assertEqual(reader.response(), (b"TX", b"original"))
+        self.assertEqual(reader.response(), (b"OK", b""))
+        self.assertFalse((self.root / "new").exists())
+
+    def assert_rejected(self, identity):
+        address = ("127.0.0.1", self.port)
+        try:
+            sock = (socket.create_connection(address, timeout=2)
+                    if identity == "plaintext" else test_tls.connect(address, 2, identity))
+            with sock:
+                sock.sendall(b"OP|W|1|sample|LI|")
+                first = sock.recv(1)
+                if identity == "plaintext" and first == b"\x15":
+                    # A TLS alert, never a file-protocol response.
+                    self.assertEqual(sock.recv(1), b"\x03")
+                else:
+                    self.assertEqual(first, b"")
+        except (ConnectionResetError, BrokenPipeError, ssl.SSLError):
+            pass
+
+    def test_authentication_required(self):
+        # Run rejected peers independently of the established writer.
+        with ThreadPoolExecutor(max_workers=1) as peer:
+            for identity in (None, "unknown", "plaintext"):
+                with self.subTest(identity=identity):
+                    peer.submit(self.assert_rejected, identity).result()
+                    self.assertEqual((self.root / "sample").read_bytes(), b"original")
+                    self.assertEqual(self.client.request(b"LI|")[0], b"TX")
+
+    def test_invalid_policy_fails_before_listening(self):
+        policy = self.base / "invalid"
+        valid = test_tls.server_args[-1].read_text()
+        for contents in ("", valid + valid, valid.replace("reader", "admin"),
+                         valid + "malformed\n"):
+            policy.write_text(contents)
+            result = subprocess.run(
+                [self.binary, str(port_candidate()), str(self.root),
+                 *test_tls.server_args[:-1], policy], capture_output=True, timeout=2)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"access policy", result.stderr)
+
     def test_connection_limit_and_slot_reuse(self):
         clients = [self.client]
         for _ in range(63):
             client = self.connect()
             self.assertEqual(client.request(b"LI|")[0], b"TX")
             clients.append(client)
-        excess = self.connect()
-        self.assert_closed(excess)
+        with self.assertRaises((ConnectionError, ssl.SSLError)):
+            self.connect()
         self.assertEqual(self.client.request(b"LI|")[0], b"TX")
         clients.pop().close()
         deadline = time.monotonic() + 2

@@ -2,6 +2,7 @@
 
 import os
 import socket
+import test_tls
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,7 @@ class NfsTests(unittest.TestCase):
             self.port = sock.getsockname()[1]
 
         self.proc = subprocess.Popen(
-            [self.binary, str(self.port), str(self.directory)],
+            [self.binary, str(self.port), str(self.directory), *test_tls.server_args],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
         self.sock = None
@@ -35,7 +36,7 @@ class NfsTests(unittest.TestCase):
                     detail = self.proc.stderr.read().decode(errors="replace")
                     self.fail(f"nfsd terminated at startup: {detail}")
                 try:
-                    self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=2)
+                    self.sock = test_tls.connect(("127.0.0.1", self.port), timeout=2)
                     self.sock.settimeout(2)
                     break
                 except (ConnectionRefusedError, TimeoutError, OSError):
@@ -244,7 +245,7 @@ class NfsTests(unittest.TestCase):
         self.check(b"OP|W|1|sample.txt|", (b"OK", b""))
         self.sock.shutdown(socket.SHUT_RDWR)
         self.sock.close()
-        self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=2)
+        self.sock = test_tls.connect(("127.0.0.1", self.port), timeout=2)
         self.sock.settimeout(2)
         self.check(b"OP|R|2|sample.txt|", (b"OK", b""))
         self.check(b"CL|2|", (b"OK", b""))

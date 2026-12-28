@@ -2,6 +2,7 @@
 #include "net_io.h"
 #include "config.h"
 
+#include <openssl/err.h>
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
@@ -51,61 +52,91 @@ int waitForSocket(int fd, short events, int64_t deadline)
     }
 }
 
-// Function to write all bytes to a socket; returns 0 on success, -1 on failure
-static int writeAllUntil(int socket_fd, const void *data, size_t length, int64_t deadline)
+/* Either direction may require the opposite poll event during TLS I/O. */
+static int retryTLS(SSL *tls, int error, int64_t deadline)
 {
-    const unsigned char *ptr = (const unsigned char *)data;
-    size_t total_written = 0;
+    if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE)
+        return -1;
+    return waitForSocket(SSL_get_fd(tls),
+                         error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline);
+}
 
-    while (total_written < length)
+int acceptTLS(SSL *tls, int64_t deadline)
+{
+    while (monotonicMilliseconds() < deadline)
     {
-        if (waitForSocket(socket_fd, POLLOUT, deadline) < 0)
-            return -1;
-        ssize_t bytes_written = send(socket_fd, ptr + total_written, length - total_written, 0);
-
-        if (bytes_written < 0)
-        {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-            {
-                continue; // Interrupted by signal, retry
-            }
-            return -1; // Write error
-        }
-
-        if (bytes_written == 0)
-        {
-            return -1; // Connection closed
-        }
-
-        total_written += (size_t)bytes_written;
+        ERR_clear_error();
+        int n = SSL_accept(tls);
+        if (n == 1)
+            return 0;
+        if (retryTLS(tls, SSL_get_error(tls, n), deadline) < 0)
+            break;
     }
+    return -1;
+}
 
+int readTLS(SSL *tls, unsigned char *data, int length, int64_t deadline)
+{
+    /* Try first: OpenSSL may already have buffered plaintext. */
+    while (monotonicMilliseconds() < deadline)
+    {
+        ERR_clear_error();
+        int n = SSL_read(tls, data, length);
+        if (n > 0)
+            return n;
+        int error = SSL_get_error(tls, n);
+        if (error == SSL_ERROR_ZERO_RETURN)
+            return 0;
+        if (retryTLS(tls, error, deadline) < 0)
+            break;
+    }
+    return -1;
+}
+
+static int writeAllUntil(SSL *tls, const void *data, size_t length, int64_t deadline)
+{
+    const unsigned char *ptr = data;
+    while (length)
+    {
+        if (monotonicMilliseconds() >= deadline)
+            return -1;
+        ERR_clear_error();
+        size_t written;
+        int result = SSL_write_ex(tls, ptr, length, &written);
+        if (result == 1)
+        {
+            ptr += written;
+            length -= written;
+        }
+        else if (retryTLS(tls, SSL_get_error(tls, result), deadline) < 0)
+            return -1;
+    }
     return 0;
 }
 
-static int writeAll(int socket_fd, const void *data, size_t length)
+static int writeAll(SSL *tls, const void *data, size_t length)
 {
-    return writeAllUntil(socket_fd, data, length,
+    return writeAllUntil(tls, data, length,
                          monotonicMilliseconds() + RESPONSE_TIMEOUT_MS);
 }
 
 // Function to send an "OK" response to the client; returns 0 on success, -1 on failure
-int sendOk(int socket_fd)
+int sendOk(SSL *tls)
 {
     const char *ok_message = "OK|";
-    return writeAll(socket_fd, ok_message, strlen(ok_message));
+    return writeAll(tls, ok_message, strlen(ok_message));
 }
 
 // Function to send an error response to the client; returns 0 on success, -1 on failure
-int sendError(int socket_fd, const char *error_code)
+int sendError(SSL *tls, const char *error_code)
 {
     char error_message[16];
     snprintf(error_message, sizeof(error_message), "ER|%s|", error_code);
-    return writeAll(socket_fd, error_message, strlen(error_message));
+    return writeAll(tls, error_message, strlen(error_message));
 }
 
 // Function to send a text response to the client; returns 0 on success, -1 on failure
-int sendText(int socket_fd, const unsigned char *data, size_t length)
+int sendText(SSL *tls, const unsigned char *data, size_t length)
 {
     char header[64];
     int64_t deadline = monotonicMilliseconds() + RESPONSE_TIMEOUT_MS;
@@ -117,13 +148,13 @@ int sendText(int socket_fd, const unsigned char *data, size_t length)
         return -1;
     }
 
-    if (writeAllUntil(socket_fd, header, (size_t)n, deadline) < 0) {
+    if (writeAllUntil(tls, header, (size_t)n, deadline) < 0) {
         return -1;
     }
 
-    if (writeAllUntil(socket_fd, data, length, deadline) < 0) {
+    if (writeAllUntil(tls, data, length, deadline) < 0) {
         return -1;
     }
 
-    return writeAllUntil(socket_fd, "|", 1, deadline);
+    return writeAllUntil(tls, "|", 1, deadline);
 }
