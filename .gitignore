@@ -1,0 +1,28 @@
+# Compiled outputs
+/P4/nfsd
+/P4/nfsd_test_timeouts
+/P4/protocol_tests
+/P4/nfsd_asan
+/P4/nfsd_tsan
+*.o
+
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Personal editor settings
+.vscode/
+
+# Local server data
+/P4/files/
+
+# Local credentials; test suites generate these in temporary directories
+*.key
+*.pem
+*.p12
+*.pfx
+.env
+.env.*
+!.env.example
