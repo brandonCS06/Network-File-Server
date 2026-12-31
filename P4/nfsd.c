@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "server.h"
 #include "access.h"
+#include "policy.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -67,10 +68,14 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    struct Access access = {0};
+    SSL_CTX *ctx = createServerTLS(argv[3], argv[4], argv[5]);
+    if (!ctx)
+        return EXIT_FAILURE;
+    struct Policy *policy = loadPolicy(argv[6]);
     int result = EXIT_FAILURE;
-    if (loadAccess(&access, argv[3], argv[4], argv[5], argv[6]) == 0)
-        result = runServer(port, directory, &access);
-    freeAccess(&access);
+    if (policy)
+        result = runServer(port, directory, ctx, policy);
+    freePolicy(policy);
+    SSL_CTX_free(ctx);
     return result;
 }

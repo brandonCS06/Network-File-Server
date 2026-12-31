@@ -15,8 +15,8 @@ test: export PATH := $(OPENSSL_PREFIX)/bin:$(PATH)
 endif
 
 LDLIBS += -lssl -lcrypto
-SOURCES = access.c nfsd.c server.c client.c protocol.c net_io.c file_ops.c
-HEADERS = access.h server.h server_internal.h client.h protocol.h net_io.h file_ops.h config.h
+SOURCES = access.c policy.c nfsd.c server.c client.c protocol.c net_io.c file_ops.c
+HEADERS = access.h policy.h server.h server_internal.h client.h protocol.h net_io.h file_ops.h config.h
 
 all: nfsd
 
@@ -37,6 +37,7 @@ test: nfsd nfsd_test_timeouts test-protocol
 	$(PYTHON) single_client_tests.py ./nfsd
 	$(PYTHON) concurrency_tests.py ./nfsd
 	$(PYTHON) hardening_tests.py ./nfsd ./nfsd_test_timeouts
+	$(PYTHON) authorization_tests.py ./nfsd
 
 clean:
 	rm -f nfsd nfsd_test_timeouts protocol_tests nfsd_asan nfsd_tsan

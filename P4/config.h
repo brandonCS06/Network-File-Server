@@ -7,6 +7,8 @@
 
 #include <stddef.h>
 
+#define FINGERPRINT_BYTES 32  /* SHA-256 */
+
 /* Shared resource limits; timeout macros may be overridden by test builds. */
 #define MAX_TRANSFER_BYTES ((size_t)1024 * 1024)
 #define MAX_FILENAME_BYTES 255

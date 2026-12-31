@@ -8,7 +8,7 @@ Brandon Le
 This project implements a TCP file server written in C. The server accepts connections from multiple clients and processes requests to list, open, read, write, and close files in a specified directory. Clients communicate with the server using the pipe-delimited protocol that is in the Project 4 handout.
 The implementation supports **multiple concurrent clients and multiple open files per connection**. Multiple clients may read the same file simultaneously, but writing requires exclusive access. Conflicting open requests are rejected rather than placed in a waiting queue.
 
-All file operations are requested through network sockets.
+Clients authenticate with mutual TLS 1.3. The server supports global reader and writer roles and optional per-file access control lists (ACLs).
 
 ## Files
 
@@ -17,28 +17,31 @@ executable; each header describes the interface used by other modules.
 
 | Module | Responsibility |
 | --- | --- |
-| [nfsd.c](./nfsd.c) | Entry point, command-line validation, and process-wide signal setup |
-| [server.c](./server.c) / [server.h](./server.h) | Listening socket, client admission, worker lifetime, and shutdown |
-| [client.c](./client.c) / [client.h](./client.h) | Per-client receive buffer, request deadlines, and ordered request processing |
-| [protocol.c](./protocol.c) / [protocol.h](./protocol.h) | Frame extraction, request validation, and parsed request types |
-| [net_io.c](./net_io.c) / [net_io.h](./net_io.h) | Monotonic deadlines, socket waits, and complete protocol responses |
-| [file_ops.c](./file_ops.c) / [file_ops.h](./file_ops.h) | Request dispatch, file operations, directory listings, and access claims |
-| [server_internal.h](./server_internal.h) | Shared server/client state and locking rules; internal to the implementation |
-| [config.h](./config.h) | Resource limits and default timeouts |
+| [nfsd.c](./P4/nfsd.c) | Entry point, command-line validation, and process-wide signal setup |
+| [server.c](./P4/server.c) / [server.h](./P4/server.h) | Listening socket, client admission, worker lifetime, and shutdown |
+| [client.c](./P4/client.c) / [client.h](./P4/client.h) | Per-client receive buffer, request deadlines, and ordered request processing |
+| [protocol.c](./P4/protocol.c) / [protocol.h](./P4/protocol.h) | Frame extraction, request validation, and parsed request types |
+| [net_io.c](./P4/net_io.c) / [net_io.h](./P4/net_io.h) | Monotonic deadlines, socket waits, and complete protocol responses |
+| [access.c](./P4/access.c) / [access.h](./P4/access.h) | TLS setup and verified client certificate fingerprints |
+| [policy.c](./P4/policy.c) / [policy.h](./P4/policy.h) | Policy parsing, identity lookup, and effective file permissions |
+| [file_ops.c](./P4/file_ops.c) / [file_ops.h](./P4/file_ops.h) | Request dispatch, file operations, directory listings, and access claims |
+| [server_internal.h](./P4/server_internal.h) | Shared server/client state and locking rules; internal to the implementation |
+| [config.h](./P4/config.h) | Resource limits and default timeouts |
 
-- [Makefile](./Makefile) — Builds the server and test executables
-- [protocol_tests.c](./protocol_tests.c) — Parser tests without sockets or threads
-- [single_client_tests.py](./single_client_tests.py) — Single-client integration tests
-- [concurrency_tests.py](./concurrency_tests.py) — Concurrency and stress tests
-- [hardening_tests.py](./hardening_tests.py) — Confinement, resource limits, and timeout tests
+- [Makefile](./P4/Makefile) — Builds the server and test executables
+- [protocol_tests.c](./P4/protocol_tests.c) — Parser tests without sockets or threads
+- [single_client_tests.py](./P4/single_client_tests.py) — Single-client integration tests
+- [concurrency_tests.py](./P4/concurrency_tests.py) — Concurrency and stress tests
+- [hardening_tests.py](./P4/hardening_tests.py) — Confinement, resource limits, and timeout tests
+- [authorization_tests.py](./P4/authorization_tests.py) — Version 2 policy and per-file access tests
 
 ### Where to start reading
 
-1. Start with `main` in [nfsd.c](./nfsd.c), which validates settings and calls `runServer`.
-2. Follow `runServer` and `clientWorker` in [server.c](./server.c) to see connection ownership.
-3. Read `handleClient` and `processBufferedRequests` in [client.c](./client.c) for the request loop.
-4. Read [protocol.c](./protocol.c) for message syntax, or `handleRequest` in [file_ops.c](./file_ops.c) for operation behavior.
-5. Refer to [net_io.c](./net_io.c) for how responses and socket deadlines work.
+1. Start with `main` in [nfsd.c](./P4/nfsd.c), which validates settings and calls `runServer`.
+2. Follow `runServer` and `clientWorker` in [server.c](./P4/server.c) to see connection ownership.
+3. Read `handleClient` and `processBufferedRequests` in [client.c](./P4/client.c) for the request loop.
+4. Read [protocol.c](./P4/protocol.c) for message syntax, or `handleRequest` in [file_ops.c](./P4/file_ops.c) for operation behavior.
+5. Refer to [net_io.c](./P4/net_io.c) for how responses and socket deadlines work.
 
 The request path is:
 
@@ -54,7 +57,7 @@ nfsd.c: main
 The parser depends only on the C standard library and configuration limits. It
 can be tested without a running server. Its parsed filename and payload pointers
 borrow the receive buffer, so each request is handled before that buffer moves.
-File-record details and operation helpers are private to [file_ops.c](./file_ops.c).
+File-record details and operation helpers are private to [file_ops.c](./P4/file_ops.c).
 Headers expose only the functions needed across module boundaries.
 
 ## Compilation and Execution
@@ -84,20 +87,26 @@ The server creates a listening TCP socket on the specified port and processes in
 
 The server continues running and accepting connections until terminated or a fatal server error occurs.
 
+### Per-file permissions
+
+To enable ACLs, put `version 2` on the first line of `access.conf`, prefix each existing identity line with `user `, and add one `allow` line per permitted user and filename. For example, `allow alice r report.txt` gives Alice read access to that file. See the [policy format and example](./P4/README) before migrating.
+
+Version 2 denies access to unlisted files, filters directory listings, and excludes files with multiple hard links. Existing three-column policies keep their global role permissions. Restart the server to apply policy changes.
+
 ## Design
 
 ### Server and client structures
 
 The implementation uses three main structures:
 
-**Server:** Stores the listening socket, pinned directory descriptor, linked list of active clients, mutex, condition variable, active-worker count, and global open-file count. The startup function receives the port and directory path as arguments.
+**Server:** Stores the listening socket, pinned directory descriptor, linked list of active clients, mutex, condition variable, active-worker count, and global open-file count. The startup function receives the port, directory path, TLS context and immutable policy.
 
-**Client:** Stores the nonblocking socket descriptor, bounded receive buffer, receive deadline, and linked list and count of open files.
+**Client:** Stores the TLS session, verified certificate fingerprint, nonblocking socket descriptor, bounded receive buffer, receive deadline, and linked list and count of open files.
 
 **OpenFile:** Stores the client-assigned file descriptor, actual POSIX file descriptor, filename, device/inode identity, access mode, and pointer to the next open-file record.
 
-The Server and Client definitions are in [server_internal.h](./server_internal.h).
-The OpenFile definition stays private to [file_ops.c](./file_ops.c).
+The Server and Client definitions are in [server_internal.h](./P4/server_internal.h).
+The OpenFile definition stays private to [file_ops.c](./P4/file_ops.c).
 
 Each client maintains its own set of open-file records. Client descriptor numbers are mapped to POSIX file descriptors returned by `open()`. The operating system maintains the current file position for each open file.
 
@@ -115,7 +124,7 @@ Each worker owns its client's receive buffer and sequential file operations.
 Client-list changes, file-claim changes, and shared counters use the mutex.
 `cleanupClientFilesLocked` explicitly requires the caller to hold that mutex;
 `handleRequest` acquires it within handlers as needed. These contracts are
-documented in [server_internal.h](./server_internal.h) and [file_ops.h](./file_ops.h).
+documented in [server_internal.h](./P4/server_internal.h) and [file_ops.h](./P4/file_ops.h).
 
 During an OPEN request, the server holds the mutex while checking whether the requested file is available, opening the file, and registering the new open-file record. This prevents race conditions where two clients might otherwise obtain conflicting access.
 
@@ -176,7 +185,7 @@ File opens use `O_NOFOLLOW` and must pass a regular-file check. Symlinks, includ
 
 The directory and its contents must be administered by trusted local users. This is application-level path confinement, not a process sandbox: preexisting hard links may refer to data also named outside the directory, and privileged mount changes or local filesystem modifications are outside this boundary.
 
-Limits are centralized in [config.h](./config.h):
+Limits are centralized in [config.h](./P4/config.h):
 
 | Resource | Limit |
 | --- | --- |
@@ -201,12 +210,12 @@ Nonblocking client sockets use `poll()` with absolute `CLOCK_MONOTONIC` deadline
 - Request assembly: 15 seconds from its first byte received by the application. Additional bytes do not extend the deadline. Buffered pipelined tails retain their arrival deadline.
 - Response transmission: 15 seconds shared by the header, body, and trailing delimiter. Partial sends do not extend it.
 
-A timeout closes the connection and releases its file claims. A partial response is not followed by an error frame. Socket deadlines do not interrupt filesystem operations blocked on unhealthy storage. These changes do not add authentication or encryption.
+A timeout closes the connection and releases its file claims. A partial response is not followed by an error frame. Socket deadlines do not interrupt filesystem operations blocked on unhealthy storage. TLS uses the same nonblocking deadlines.
 
 ## Testing Strategy
 
-Testing uses a standalone C parser suite and three Python 3 integration suites:
-single-client functionality, concurrency, and hardening. The integration scripts
+Testing uses a standalone C parser suite and four Python 3 integration suites covering
+single-client functionality, concurrency, hardening, and authorization. The integration scripts
 exercise the executable over TCP and do not depend on its internal module layout.
 
 All scripts use Python standard-library modules. They automatically create temporary directories and files, select a local TCP port, launch `nfsd` as a subprocess, and clean up afterward.
@@ -225,7 +234,7 @@ Use `make test PYTHON=/path/to/python3` to choose an interpreter.
 make test-protocol
 ```
 
-[protocol_tests.c](./protocol_tests.c) links only with [protocol.c](./protocol.c).
+[protocol_tests.c](./P4/protocol_tests.c) links only with [protocol.c](./P4/protocol.c).
 It checks all five operations, every incomplete prefix of representative frames,
 binary payloads containing delimiters and NUL bytes, pipelined frame boundaries,
 malformed fields, integer/count limits, and maximum-length filenames. It also
@@ -290,9 +299,17 @@ make nfsd nfsd_test_timeouts
 python3 hardening_tests.py ./nfsd ./nfsd_test_timeouts
 ```
 
-The 16 hardening tests cover symlinks, FIFOs and directories, invalid and unterminated fields, hard-link exclusion before truncation, pinned-directory behavior, independent listing offsets, exact and oversized request limits, maximum-size pipelined writes, listing limits, file and connection exhaustion, slot reuse, and timeout cleanup. Complete buffered requests remain valid while earlier responses send, even if the total exceeds the request-assembly deadline.
+The hardening tests cover authentication, reader restrictions, handshake deadlines, symlinks, FIFOs and directories, invalid and unterminated fields, hard-link exclusion before truncation, pinned-directory behavior, independent listing offsets, exact and oversized request limits, maximum-size pipelined writes, listing limits, file and connection exhaustion, slot reuse, and timeout cleanup. Complete buffered requests remain valid while earlier responses send, even if the total exceeds the request-assembly deadline.
 
 The separate `nfsd_test_timeouts` executable uses a 2.5-second idle timeout and 0.8-second request/response timeouts. Production defaults remain 60/15/15 seconds. Tests exercise incomplete headers, incomplete WRITE bodies with continuing trickle traffic, pipelined partial tails, and responses stalled by a client that stops reading.
+
+### Per-file authorization tests
+
+```bash
+python3 authorization_tests.py ./nfsd
+```
+
+These tests use temporary client certificates and version 2 policies. They check filtered listings, independent read and write grants, denied creation and truncation, handle reuse, exact names, hard links, and invalid policies.
 
 ## Error Handling
 
@@ -304,13 +321,13 @@ The implementation uses the error codes defined in the handout.
 - `12` — File descriptor is not open
 - `13` — File is open for reading and cannot be opened for writing
 - `14` — File is open for writing and cannot be opened again
+- `15` — Permission denied by role, file grant, or version 2 link restrictions
 
 Errors are communicated to clients using `ER|code|`.
 
 ## Extra Notes
 - The server supports single-component filenames within its pinned directory and does not implement recursive directory traversal.
 - Directory listings include regular files only and do not follow symlinks.
-- Authentication and user authorization was not implemented
 - There is no waiting queue for conflicting file-access requests.
 - Each admitted connection receives its own worker thread, up to 64 active workers. The operating system may impose lower resource limits.
-- The server does not implement an interactive client interface. The provided Python test programs communicate directly using TCP sockets.
+- The server does not implement an interactive client interface. The provided Python test programs communicate using TLS over TCP.

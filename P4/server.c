@@ -129,24 +129,22 @@ static void *clientWorker(void *arg)
     free(work);
 
     // Process requests until disconnect or error
-    int result = -1;
-    client->tls = SSL_new(server->access->ctx);
+    const struct Identity *user = NULL;
+    client->tls = SSL_new(server->ctx);
     if (client->tls && SSL_set_fd(client->tls, client->socket_fd) &&
-        acceptTLS(client->tls, client->receive_deadline) == 0)
-        client->identity = identifyPeer(server->access, client->tls);
+        acceptTLS(client->tls, client->receive_deadline) == 0 &&
+        peerFingerprint(client->tls, client->fingerprint) == 0)
+        user = lookupIdentity(server->policy, client->fingerprint);
 
-    if (client->identity)
+    if (user)
     {
-        fprintf(stderr, "auth=accepted user=%s\n", client->identity->name);
+        fprintf(stderr, "auth=accepted user=%s\n", user->name);
         client->receive_deadline = monotonicMilliseconds() + IDLE_TIMEOUT_MS;
-        result = handleClient(server, client);
+        if (handleClient(server, client) < 0)
+            fprintf(stderr, "Client connection ended with an error\n");
     }
     else
         fprintf(stderr, "auth=denied\n");
-    if (client->identity && result < 0)
-    {
-        fprintf(stderr, "Client connection ended with an error\n");
-    }
 
     // Remove this client from shared server state
     lockServer(server);
@@ -205,9 +203,10 @@ static void stopAndWaitForWorkers(struct Server *server)
     unlockServer(server);
 }
 
-int runServer(unsigned short port, const char *directory, const struct Access *access)
+int runServer(unsigned short port, const char *directory, SSL_CTX *ctx,
+              const struct Policy *policy)
 {
-    struct Server server = {.access = access, .listen_fd = -1, .root_fd = -1, .clients = NULL};
+    struct Server server = {.ctx = ctx, .policy = policy, .listen_fd = -1, .root_fd = -1};
 
     //initialize mutex
     int err = pthread_mutex_init(&server.state_mutex,NULL);

@@ -8,7 +8,7 @@ Brandon Le
 This project implements a TCP file server written in C. The server accepts connections from multiple clients and processes requests to list, open, read, write, and close files in a specified directory. Clients communicate with the server using the pipe-delimited protocol that is in the Project 4 handout.
 The implementation supports **multiple concurrent clients and multiple open files per connection**. Multiple clients may read the same file simultaneously, but writing requires exclusive access. Conflicting open requests are rejected rather than placed in a waiting queue.
 
-All file operations are requested through network sockets.
+Clients authenticate with mutual TLS 1.3. The server supports global reader and writer roles and optional per-file access control lists (ACLs).
 
 ## Files
 
@@ -22,6 +22,8 @@ executable; each header describes the interface used by other modules.
 | [client.c](./client.c) / [client.h](./client.h) | Per-client receive buffer, request deadlines, and ordered request processing |
 | [protocol.c](./protocol.c) / [protocol.h](./protocol.h) | Frame extraction, request validation, and parsed request types |
 | [net_io.c](./net_io.c) / [net_io.h](./net_io.h) | Monotonic deadlines, socket waits, and complete protocol responses |
+| [access.c](./access.c) / [access.h](./access.h) | TLS setup and verified client certificate fingerprints |
+| [policy.c](./policy.c) / [policy.h](./policy.h) | Policy parsing, identity lookup, and effective file permissions |
 | [file_ops.c](./file_ops.c) / [file_ops.h](./file_ops.h) | Request dispatch, file operations, directory listings, and access claims |
 | [server_internal.h](./server_internal.h) | Shared server/client state and locking rules; internal to the implementation |
 | [config.h](./config.h) | Resource limits and default timeouts |
@@ -31,6 +33,7 @@ executable; each header describes the interface used by other modules.
 - [single_client_tests.py](./single_client_tests.py) — Single-client integration tests
 - [concurrency_tests.py](./concurrency_tests.py) — Concurrency and stress tests
 - [hardening_tests.py](./hardening_tests.py) — Confinement, resource limits, and timeout tests
+- [authorization_tests.py](./authorization_tests.py) — Version 2 policy and per-file access tests
 
 ### Where to start reading
 
@@ -80,28 +83,72 @@ certificate chain and hostname/IP against its subject alternative names.
 Keep the server key, CA material and policy **outside** the exported directory.
 Run as an unprivileged account and restrict the server key to that account.
 
-[access.c](./access.c) checks the client chain and matches the leaf certificate's
-SHA-256 fingerprint to a local identity. The policy contains one line per
-identity: name (1–64 letters, digits, dots, underscores or hyphens), role
-(`reader` or `writer`) and 64 hexadecimal digits, separated by whitespace.
-No comments or blank lines. Empty/malformed policies and duplicate names
-or fingerprints prevent startup. For example, with issued certificates:
+[access.c](./access.c) verifies the certificate chain and extracts the leaf
+certificate's SHA-256 fingerprint. [policy.c](./policy.c) maps that fingerprint
+to a local identity. The server disconnects unlisted clients before processing
+requests. Each handshake has a five-second deadline and uses a worker slot.
+
+Get a client's fingerprint with this command.
 
 ```bash
 openssl x509 -in alice.pem -noout -fingerprint -sha256
 ```
 
-Remove the label and colons from the result and put the digits after
-`alice reader ` on one line. Use `bob writer ` with Bob's own fingerprint.
-Restart after policy changes, revocation or certificate renewal; stopping
-the old server closes existing sessions. No live reload.
+Remove the label and colons. Use the remaining 64 hexadecimal digits in place
+of each placeholder below, with a different certificate for each user.
+Usernames may contain 1–64 ASCII letters, digits, dots, underscores or hyphens.
+Duplicate names and fingerprints prevent startup.
 
-Both roles can list and read the entire export and close their own handles.
-Only writers may create or overwrite files. Missing or unlisted certificates
-are disconnected before request processing. Authentication and permission
-decisions go to stderr; open filenames are hex encoded. Decisions are not
-confirmation that a filesystem operation succeeded. A handshake has a
-five-second deadline and consumes one of the existing worker slots.
+#### Version 2 per-file policy
+
+Put `version 2` on the first line of `access.conf`. Declare each user before
+granting them access. Blank lines after the header are allowed.
+
+```text
+version 2
+
+user alice reader <alice_fingerprint>
+user bob writer <bob_fingerprint>
+
+allow alice r shared notes.txt
+allow bob rw shared notes.txt
+allow bob w inbox.txt
+```
+
+Alice can list and read `shared notes.txt`. Bob can also create or overwrite
+it. Bob can list and write `inbox.txt` without reading its contents. Neither
+user can see or open any other file.
+
+- A `reader` can receive only `r`. A `writer` can receive `r`, `w` or `rw`.
+  Opening with `W` creates a missing file or truncates an existing file.
+- Each user starts with no file permissions. Use one grant per user and
+  filename. Unknown users, duplicate grants, invalid modes, and grants that
+  exceed a role prevent startup.
+- Separate fields with spaces or tabs. The filename is the rest of the line
+  after the mode and separator. Internal spaces are literal. Leading or
+  trailing whitespace, tabs, line breaks, `|`, `/`, NUL, `.` and `..` are
+  unsupported in filenames. The limit is 255 bytes. There are no comments
+  or wildcard expansions.
+- Names match the exact bytes of directory entries. An ACL open scans the
+  directory to check spelling, including on case-insensitive filesystems.
+  Files with multiple hard links are hidden and cannot be opened. The server
+  checks the link count again before reading or writing.
+- The server checks permissions before opening a file or reporting a conflict.
+  It checks the original filename again on each read or write. Clients can
+  always close their own open handles. Listing flags show current file use.
+
+#### Legacy policy and migration
+
+An unversioned policy retains the original three-column format with one
+`name role fingerprint` per line and no empty lines. Both roles can list
+and read all regular files, and writers can create and overwrite files.
+Hard links retain the existing reader/writer exclusion rules.
+
+To migrate, add the version header, prefix every identity line with `user `,
+and add explicit grants. Keep the policy outside the served directory.
+**Restart the server to apply policy changes or certificate replacements.**
+The running process holds an immutable policy. It logs authentication and
+authorization decisions to stderr, with open filenames encoded in hex.
 
 The server creates a listening TCP socket on the specified port and processes incoming client connections. The directory argument determines where files are read and written.
 
@@ -113,9 +160,9 @@ The server continues running and accepting connections until terminated or a fat
 
 The implementation uses three main structures:
 
-**Server:** Stores the listening socket, pinned directory descriptor, linked list of active clients, mutex, condition variable, active-worker count, and global open-file count. The startup function receives the port, directory path and immutable access configuration.
+**Server:** Stores the listening socket, pinned directory descriptor, linked list of active clients, mutex, condition variable, active-worker count, and global open-file count. The startup function receives the port, directory path, TLS context and immutable policy.
 
-**Client:** Stores the TLS session, verified identity, the nonblocking socket descriptor, bounded receive buffer, receive deadline, and linked list and count of open files.
+**Client:** Stores the TLS session, verified certificate fingerprint, nonblocking socket descriptor, bounded receive buffer, receive deadline, and linked list and count of open files.
 
 **OpenFile:** Stores the client-assigned file descriptor, actual POSIX file descriptor, filename, device/inode identity, access mode, and pointer to the next open-file record.
 
@@ -228,8 +275,8 @@ A timeout closes the connection and releases its file claims. A partial response
 
 ## Testing Strategy
 
-Testing uses a standalone C parser suite and three Python 3 integration suites:
-single-client functionality, concurrency, and hardening. The integration scripts
+Testing uses a standalone C parser suite and four Python 3 integration suites covering
+single-client functionality, concurrency, hardening, and authorization. The integration scripts
 exercise the executable over TCP and do not depend on its internal module layout.
 
 The integration suites use standard-library Python modules and [test_tls.py](./test_tls.py) to generate ephemeral certificates with the OpenSSL CLI. They automatically create temporary directories and files, select a local TCP port, launch `nfsd` as a subprocess, and clean up afterward.
@@ -317,6 +364,14 @@ The hardening tests cover authentication, reader restrictions, handshake deadlin
 
 The separate `nfsd_test_timeouts` executable uses a 2.5-second idle timeout and 0.8-second request/response timeouts. Production defaults remain 60/15/15 seconds. Tests exercise incomplete headers, incomplete WRITE bodies with continuing trickle traffic, pipelined partial tails, and responses stalled by a client that stops reading.
 
+### Per-file authorization tests
+
+```bash
+python3 authorization_tests.py ./nfsd
+```
+
+These tests use temporary client certificates and version 2 policies. They check filtered listings, independent read and write grants, denied creation and truncation, handle reuse, exact names, hard links, and invalid policies.
+
 ## Error Handling
 
 The implementation uses the error codes defined in the handout.
@@ -327,8 +382,7 @@ The implementation uses the error codes defined in the handout.
 - `12` — File descriptor is not open
 - `13` — File is open for reading and cannot be opened for writing
 - `14` — File is open for writing and cannot be opened again
-
-- `15` — Authenticated reader attempted a write or write-open
+- `15` — Permission denied by role, file grant, or version 2 link restrictions
 
 Errors are communicated to clients using `ER|code|`.
 

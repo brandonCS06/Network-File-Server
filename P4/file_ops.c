@@ -74,6 +74,46 @@ static char fileAccessStatus(const struct Server *server, const char *filename,
     return status;
 }
 
+/* Independent directory offsets for listings and exact-name checks. */
+static DIR *openDirectory(int root_fd)
+{
+    int fd = openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return NULL;
+    DIR *dir = fdopendir(fd);
+    if (!dir)
+        close(fd);
+    return dir;
+}
+
+/* A case-insensitive filesystem can resolve an ACL name to a different
+ * directory entry. Check the actual spelling outside the claims mutex.
+ * If absent, only an exclusive create may proceed. */
+static int exactEntry(int root_fd, const char *filename)
+{
+    DIR *dir = openDirectory(root_fd);
+    if (!dir)
+        return -1;
+    int found = 0;
+    for (;;)
+    {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry)
+        {
+            if (errno)
+                found = -1;
+            break;
+        }
+        if (!strcmp(entry->d_name, filename))
+        {
+            found = 1;
+            break;
+        }
+    }
+    return closedir(dir) == 0 ? found : -1;
+}
+
 // Validate the opened descriptor before truncating or publishing it.
 static int handleOpen(struct Server *server, struct Client *client, char mode, int client_fd, const char *filename)
 {
@@ -82,6 +122,19 @@ static int handleOpen(struct Server *server, struct Client *client, char mode, i
         strchr(filename, '/') != NULL || strcmp(filename, ".") == 0 ||
         strcmp(filename, "..") == 0 || findOpenFile(client, client_fd) != NULL)
         return sendError(client->tls, "01");
+
+    int flags = O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+    flags |= mode == 'R' ? O_RDONLY : O_WRONLY | O_CREAT;
+    if (server->policy->per_file)
+    {
+        int exists = exactEntry(server->root_fd, filename);
+        if (exists < 0)
+            return sendError(client->tls, "10");
+        if (!exists && mode == 'R')
+            return sendError(client->tls, "11");
+        if (!exists)
+            flags |= O_EXCL;
+    }
 
     struct OpenFile *entry = calloc(1, sizeof(*entry));
     if (entry == NULL)
@@ -107,18 +160,25 @@ static int handleOpen(struct Server *server, struct Client *client, char mode, i
         goto rejected;
     }
 
-    int flags = O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
-    flags |= mode == 'R' ? O_RDONLY : O_WRONLY | O_CREAT;
     system_fd = openat(server->root_fd, filename, flags, 0644);
     if (system_fd < 0)
     {
-        error = errno == ENOENT ? "11" : "10";
+        if (errno == ENOENT)
+            error = "11";
+        else if (errno == EEXIST && (flags & O_EXCL))
+            error = "15";
         goto rejected;
     }
 
     struct stat st;
     if (fstat(system_fd, &st) < 0 || !S_ISREG(st.st_mode))
         goto rejected;
+
+    if (server->policy->per_file && st.st_nlink != 1)
+    {
+        error = "15";
+        goto rejected;
+    }
 
     /* Hard-link aliases must obey the same reader/writer exclusion. */
     status = fileAccessStatus(server, filename, &st);
@@ -152,15 +212,8 @@ rejected:
 }
 
 //Process RE
-static int handleRead(struct Client *client, int client_fd, size_t requested)
+static int handleRead(struct Client *client, const struct OpenFile *file, size_t requested)
 {
-    // Find the open file record.
-    struct OpenFile *file = findOpenFile(client, client_fd);
-    if (file == NULL)
-    {
-        return sendError(client->tls, "12");
-    }
-
     //make sure file was opened for reading
     if(file->mode != 'R')
     {
@@ -211,16 +264,9 @@ static int handleRead(struct Client *client, int client_fd, size_t requested)
 }
 
 //	Process WR
-static int handleWrite(struct Client *client, int client_fd, const unsigned char *data, size_t length)
+static int handleWrite(struct Client *client, const struct OpenFile *file,
+                       const unsigned char *data, size_t length)
 {
-    //find open file
-    struct OpenFile *file = findOpenFile(client, client_fd);
-
-    if(file == NULL)
-    {
-        return sendError(client->tls, "12");
-    }
-
     //confirm writing is enabled
     if(file->mode != 'W')
     {
@@ -378,18 +424,12 @@ static int appendListingLine(char **buffer,size_t *length,size_t *capacity,char 
 }
 
 //Function to handle the LIST request; returns 0 on success, -1 on failure
-static int handleList(struct Server *server, struct Client *client)
+static int handleList(struct Server *server, struct Client *client, const struct Identity *user)
 {
-    /* A fresh open description gives each listing its own directory offset. */
-    int directory_fd = openat(server->root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (directory_fd < 0)
+    DIR *dir = openDirectory(server->root_fd);
+    if (!dir)
         return sendError(client->tls, "10");
-    DIR *dir = fdopendir(directory_fd);
-    if (dir == NULL)
-    {
-        close(directory_fd);
-        return sendError(client->tls, "10");
-    }
+    int directory_fd = dirfd(dir);
 
     char *listing = NULL;
     size_t listing_len = 0;
@@ -408,7 +448,8 @@ static int handleList(struct Server *server, struct Client *client)
         }
 
         if (strcmp(entry->d_name, ".") == 0 ||
-            strcmp(entry->d_name, "..") == 0)
+            strcmp(entry->d_name, "..") == 0 ||
+            filePermissions(server->policy, user, entry->d_name) == PERM_NONE)
             continue;
 
         struct stat st;
@@ -427,7 +468,7 @@ static int handleList(struct Server *server, struct Client *client)
         }
 
         // Listing regular files only is our simplifying design choice.
-        if (!S_ISREG(st.st_mode))
+        if (!S_ISREG(st.st_mode) || (server->policy->per_file && st.st_nlink != 1))
             continue;
 
         lockServer(server);
@@ -459,13 +500,10 @@ static int handleList(struct Server *server, struct Client *client)
 //	Call the appropriate handler based on the request type
 int handleRequest(struct Server *server, struct Client *client, const struct Request *request)
 {
-    const struct Identity *user = client->identity;
-    if (!user || (user->role != READER && user->role != WRITER))
+    const struct Identity *user = lookupIdentity(server->policy, client->fingerprint);
+    if (!user)
         return -1;
 
-    int writing = request->type == REQUEST_WRITE ||
-                  (request->type == REQUEST_OPEN && request->mode == 'W');
-    int allowed = !writing || user->role == WRITER;
     static const char *const operations[] = {
         [REQUEST_LIST] = "LI", [REQUEST_OPEN] = "OP", [REQUEST_READ] = "RE",
         [REQUEST_WRITE] = "WR", [REQUEST_CLOSE] = "CL"
@@ -474,58 +512,64 @@ int handleRequest(struct Server *server, struct Client *client, const struct Req
         !operations[request->type])
         return -1;
 
-    /* Hex encode untrusted filename bytes so they cannot forge log lines. */
+    const struct OpenFile *file = NULL;
+    char filename[MAX_FILENAME_BYTES + 1];
     char name[2 * MAX_FILENAME_BYTES + 1] = "";
+    int allowed = 1;
     if (request->type == REQUEST_OPEN)
     {
         if (request->filename_len > MAX_FILENAME_BYTES)
             return -1;
+        memcpy(filename, request->filename, request->filename_len);
+        filename[request->filename_len] = '\0';
+        unsigned int required = request->mode == 'W' ? PERM_WRITE : PERM_READ;
+        allowed = (filePermissions(server->policy, user, filename) & required) != 0;
+
+        /* Hex encode untrusted filename bytes so they cannot forge log lines. */
         for (size_t i = 0; i < request->filename_len; i++)
             snprintf(name + 2*i, 3, "%02x", request->filename[i]);
     }
+    else if (request->type == REQUEST_READ || request->type == REQUEST_WRITE)
+    {
+        file = findOpenFile(client, request->client_fd);
+        unsigned int required = request->type == REQUEST_WRITE ? PERM_WRITE : PERM_READ;
+        if (file)
+        {
+            allowed = (filePermissions(server->policy, user, file->filename) & required) != 0;
+            if (allowed && server->policy->per_file)
+            {
+                struct stat st;
+                allowed = fstat(file->system_fd, &st) == 0 && st.st_nlink == 1;
+            }
+        }
+        else
+        {
+            /* Preserve the reader role's unconditional denial of writes. */
+            allowed = required != PERM_WRITE || user->role == WRITER;
+        }
+    }
+
     fprintf(stderr, "user=%s op=%s fd=%d name_hex=%s access=%s\n", user->name,
             operations[request->type], request->client_fd, name,
             allowed ? "allowed" : "denied");
     if (!allowed)
         return sendError(client->tls, "15");
+    if (!file && (request->type == REQUEST_READ || request->type == REQUEST_WRITE))
+        return sendError(client->tls, "12");
 
-    switch(request->type)
+    switch (request->type)
     {
         case REQUEST_OPEN:
-        {
-            // Convert the parsed filename into a C string.
-            if (request->filename_len == SIZE_MAX)
-            {
-                return sendError(client->tls, "01");
-            }
-
-            char *filename = malloc(request->filename_len + 1);
-
-            if (filename == NULL)
-            {
-                return sendError(client->tls, "10");
-            }
-
-            memcpy(filename, request->filename,
-                   request->filename_len);
-
-            filename[request->filename_len] = '\0';
-
-
-            int result = handleOpen(server,client,request->mode,request->client_fd,filename);
-
-            free(filename);
-            return result;
-        }
+            return handleOpen(server, client, request->mode, request->client_fd, filename);
         case REQUEST_READ:
-            return handleRead(client,request->client_fd,request->count);
+            return handleRead(client, file, request->count);
         case REQUEST_WRITE:
-            return handleWrite(client, request->client_fd, request->payload, request->count);
+            return handleWrite(client, file, request->payload, request->count);
         case REQUEST_CLOSE:
             return handleClose(server, client, request->client_fd);
         case REQUEST_LIST:
-            return handleList(server, client);
+            return handleList(server, client, user);
         default:
-            return sendError(client->tls, "11");
+            return -1;
     }
 }
