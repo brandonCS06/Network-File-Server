@@ -28,6 +28,33 @@ struct OpenFile {
     struct OpenFile *next;
 };
 
+/* Only owned response bytes and static error codes survive endRequest. */
+struct TextResponse {
+    unsigned char *data;
+    size_t length;
+};
+
+/* Keep recent revoked numbers separate from live claims. A successful OP
+ * may reuse a number, but a new grant alone never revives an old handle. */
+static size_t revokedIndex(const struct Client *client, int fd)
+{
+    for (size_t i = 0; i < client->revoked_count; i++)
+        if (client->revoked_fds[i] == fd)
+            return i;
+    return client->revoked_count;
+}
+
+static int forgetRevoked(struct Client *client, int fd)
+{
+    size_t i = revokedIndex(client, fd);
+    if (i == client->revoked_count)
+        return 0;
+    client->revoked_count--;
+    memmove(&client->revoked_fds[i], &client->revoked_fds[i+1],
+            (client->revoked_count - i) * sizeof(int));
+    return 1;
+}
+
 //Find the OS descriptor associated with a client descriptor
 static struct OpenFile *findOpenFile(struct Client *client, int client_fd)
 {
@@ -87,7 +114,7 @@ static DIR *openDirectory(int root_fd)
 }
 
 /* A case-insensitive filesystem can resolve an ACL name to a different
- * directory entry. Check the actual spelling outside the claims mutex.
+ * directory entry. Check the spelling at ACL open or legacy migration.
  * If absent, only an exclusive create may proceed. */
 static int exactEntry(int root_fd, const char *filename)
 {
@@ -115,13 +142,14 @@ static int exactEntry(int root_fd, const char *filename)
 }
 
 // Validate the opened descriptor before truncating or publishing it.
-static int handleOpen(struct Server *server, struct Client *client, char mode, int client_fd, const char *filename)
+static const char *handleOpen(struct Server *server, struct Client *client,
+                              char mode, int client_fd, const char *filename)
 {
     if ((mode != 'R' && mode != 'W') || filename == NULL ||
         filename[0] == '\0' || strlen(filename) > MAX_FILENAME_BYTES ||
         strchr(filename, '/') != NULL || strcmp(filename, ".") == 0 ||
         strcmp(filename, "..") == 0 || findOpenFile(client, client_fd) != NULL)
-        return sendError(client->tls, "01");
+        return "01";
 
     int flags = O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
     flags |= mode == 'R' ? O_RDONLY : O_WRONLY | O_CREAT;
@@ -129,21 +157,21 @@ static int handleOpen(struct Server *server, struct Client *client, char mode, i
     {
         int exists = exactEntry(server->root_fd, filename);
         if (exists < 0)
-            return sendError(client->tls, "10");
+            return "10";
         if (!exists && mode == 'R')
-            return sendError(client->tls, "11");
+            return "11";
         if (!exists)
             flags |= O_EXCL;
     }
 
     struct OpenFile *entry = calloc(1, sizeof(*entry));
     if (entry == NULL)
-        return sendError(client->tls, "10");
+        return "10";
     entry->filename = strdup(filename);
     if (entry->filename == NULL)
     {
         free(entry);
-        return sendError(client->tls, "10");
+        return "10";
     }
 
     const char *error = "10";
@@ -197,10 +225,11 @@ static int handleOpen(struct Server *server, struct Client *client, char mode, i
     entry->inode = st.st_ino;
     entry->next = client->open_files;
     client->open_files = entry;
+    forgetRevoked(client, client_fd);
     client->open_file_count++;
     server->open_file_count++;
     unlockServer(server);
-    return sendOk(client->tls);
+    return NULL;
 
 rejected:
     if (system_fd >= 0)
@@ -208,35 +237,36 @@ rejected:
     unlockServer(server);
     free(entry->filename);
     free(entry);
-    return sendError(client->tls, error);
+    return error;
 }
 
 //Process RE
-static int handleRead(struct Client *client, const struct OpenFile *file, size_t requested)
+static const char *handleRead(const struct OpenFile *file,
+                              size_t requested, struct TextResponse *response)
 {
     //make sure file was opened for reading
     if(file->mode != 'R')
     {
-        return sendError(client->tls, "01");
+        return "01";
     }
 
     //handle a request for zero bytes
     if(requested == 0)
     {
-        return sendText(client->tls, NULL,0);
+        return NULL;
     }
 
     //ensure requested count fits in ssize_t
     if(requested > MAX_TRANSFER_BYTES || requested > (size_t)SSIZE_MAX)
     {
-        return sendError(client->tls, "01");
+        return "01";
     }
 
     //allocate buffer for requested type
     unsigned char *buffer = malloc(requested);
     if (buffer == NULL)
     {
-        return sendError(client->tls, "10");
+        return "10";
     }
 
     //read from OS fd
@@ -253,30 +283,28 @@ static int handleRead(struct Client *client, const struct OpenFile *file, size_t
     if(bytesRead == -1)
     {
         free(buffer);
-        return sendError(client->tls, "10");
+        return "10";
     }
 
-    //sreturn exact num of bytes read
-    int result = sendText(client->tls, buffer, (size_t)bytesRead);
-
-    free(buffer);
-    return result;
+    response->data = buffer;
+    response->length = (size_t)bytesRead;
+    return NULL;
 }
 
 //	Process WR
-static int handleWrite(struct Client *client, const struct OpenFile *file,
-                       const unsigned char *data, size_t length)
+static const char *handleWrite(const struct OpenFile *file,
+                               const unsigned char *data, size_t length)
 {
     //confirm writing is enabled
     if(file->mode != 'W')
     {
-        return sendError(client->tls, "01");
+        return "01";
     }
 
     //validate data pointer
     if(length > MAX_TRANSFER_BYTES || (length > 0 && data == NULL))
     {
-        return sendError(client->tls,"01");
+        return "01";
     }
 
     //track how many bytes have been written
@@ -303,78 +331,88 @@ static int handleWrite(struct Client *client, const struct OpenFile *file,
 
         if(bytesWritten <= 0)
         {
-            return sendError(client->tls, "10");
+            return "10";
         }
 
         totalWritten += (size_t)bytesWritten;
     }
 
-    return sendOk(client->tls);
+    return NULL;
 }
 
-//Process CL
-static int handleClose(struct Server *server, struct Client *client, int client_fd)
+/* All release paths remove the record and adjust both counters exactly once. */
+static int releaseFileLocked(struct Server *server, struct Client *client,
+                             struct OpenFile **link)
 {
-    lockServer(server);
-
-    struct OpenFile **current = &client->open_files;
-
-    // Find matching client descriptor
-    while (*current != NULL &&
-           (*current)->client_fd != client_fd)
-    {
-        current = &(*current)->next;
-    }
-
-    if (*current == NULL)
-    {
-        unlockServer(server);
-        return sendError(client->tls, "12");
-    }
-
-    struct OpenFile *entry = *current;
-
-    // Remove the record from the linked list
-    *current = entry->next;
+    struct OpenFile *file = *link;
+    *link = file->next;
     client->open_file_count--;
     server->open_file_count--;
-
-    // Close the actual file
-    int closeResult = close(entry->system_fd);
-
-    free(entry->filename);
-    free(entry);
-
-    unlockServer(server);
-
-    // Send response outside the critical section
-    if (closeResult == -1)
-    {
-        return sendError(client->tls, "10");
-    }
-
-    return sendOk(client->tls);
+    int result = close(file->system_fd);
+    free(file->filename);
+    free(file);
+    return result;
 }
 
-//	Close files when a client disconnects
+static const char *handleClose(struct Server *server, struct Client *client, int client_fd)
+{
+    lockServer(server);
+    struct OpenFile **link = &client->open_files;
+    while (*link && (*link)->client_fd != client_fd)
+        link = &(*link)->next;
+
+    const char *error = NULL;
+    if (*link)
+    {
+        if (releaseFileLocked(server, client, link) < 0)
+            error = "10";
+    }
+    else if (!forgetRevoked(client, client_fd))
+        error = "12";
+    unlockServer(server);
+    return error;
+}
+
 void cleanupClientFilesLocked(struct Server *server, struct Client *client)
 {
-    //continue while files remain open
-    while(client->open_files != NULL)
+    while (client->open_files)
+        releaseFileLocked(server, client, &client->open_files);
+}
+
+static int stillAuthorized(const struct Server *server, const struct Policy *replacement,
+                           const struct Identity *user, const struct OpenFile *file)
+{
+    unsigned int required = file->mode == 'W' ? PERM_WRITE : PERM_READ;
+    if (!(filePermissions(replacement, user, file->filename) & required))
+        return 0;
+    if (!replacement->per_file)
+        return 1;
+
+    /* A handle opened under the legacy policy may have used a filesystem
+     * alias. Require the exact directory entry and original file identity. */
+    struct stat st;
+    return fstatat(server->root_fd, file->filename, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+           S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+           st.st_dev == file->device && st.st_ino == file->inode &&
+           (server->policy->per_file || exactEntry(server->root_fd, file->filename) == 1);
+}
+
+void revokeClientFilesLocked(struct Server *server, struct Client *client,
+                             const struct Policy *replacement, const struct Identity *user)
+{
+    struct OpenFile **link = &client->open_files;
+    while (*link)
     {
-        //get the first open file
-        struct OpenFile *file = client->open_files;
-
-        //remove it from the list and close
-        client->open_files = file->next;
-        client->open_file_count--;
-        server->open_file_count--;
-
-        close(file->system_fd);
-
-        //free the memory allocated for the file
-        free(file->filename);
-        free(file);
+        struct OpenFile *file = *link;
+        if (stillAuthorized(server, replacement, user, file))
+        {
+            link = &file->next;
+            continue;
+        }
+        if (client->revoked_count == MAX_CLIENT_FILES)
+            forgetRevoked(client, client->revoked_fds[0]);
+        client->revoked_fds[client->revoked_count++] = file->client_fd;
+        releaseFileLocked(server, client, link);
     }
 }
 
@@ -423,12 +461,13 @@ static int appendListingLine(char **buffer,size_t *length,size_t *capacity,char 
     return 0;
 }
 
-//Function to handle the LIST request; returns 0 on success, -1 on failure
-static int handleList(struct Server *server, struct Client *client, const struct Identity *user)
+/* Build a complete listing while the policy is pinned. */
+static const char *handleList(struct Server *server, const struct Identity *user,
+                              struct TextResponse *response)
 {
     DIR *dir = openDirectory(server->root_fd);
     if (!dir)
-        return sendError(client->tls, "10");
+        return "10";
     int directory_fd = dirfd(dir);
 
     char *listing = NULL;
@@ -487,89 +526,102 @@ static int handleList(struct Server *server, struct Client *client, const struct
     if (closedir(dir) < 0)
         failed = 1;
 
-    int result;
     if (failed)
-        result = sendError(client->tls, "10");
-    else
-        result = sendText(client->tls,(const unsigned char *)listing, listing_len);
-
-    free(listing);
-    return result;
+    {
+        free(listing);
+        return "10";
+    }
+    response->data = (unsigned char *)listing;
+    response->length = listing_len;
+    return NULL;
 }
 
-//	Call the appropriate handler based on the request type
+/* The caller pins the policy and this client's file records. NULL means
+ * success. All other return values are static protocol error codes. */
+static const char *executeRequest(struct Server *server, struct Client *client,
+                                  const struct Identity *user, const struct Request *request,
+                                  struct TextResponse *response)
+{
+    int fd = request->client_fd;
+    switch (request->type)
+    {
+        case REQUEST_OPEN:
+        {
+            char filename[MAX_FILENAME_BYTES + 1];
+            memcpy(filename, request->filename, request->filename_len);
+            filename[request->filename_len] = '\0';
+            unsigned int required = request->mode == 'W' ? PERM_WRITE : PERM_READ;
+            if (!(filePermissions(server->policy, user, filename) & required))
+                return "15";
+            return handleOpen(server, client, request->mode, fd, filename);
+        }
+        case REQUEST_READ:
+        case REQUEST_WRITE:
+        {
+            int writing = request->type == REQUEST_WRITE;
+            if ((writing && user->role != WRITER) ||
+                revokedIndex(client, fd) < client->revoked_count)
+                return "15";
+            const struct OpenFile *file = findOpenFile(client, fd);
+            if (!file)
+                return "12";
+            unsigned int required = writing ? PERM_WRITE : PERM_READ;
+            if (!(filePermissions(server->policy, user, file->filename) & required))
+                return "15";
+            if (server->policy->per_file)
+            {
+                struct stat st;
+                if (fstat(file->system_fd, &st) < 0 || st.st_nlink != 1)
+                    return "15";
+            }
+            if (writing)
+                return handleWrite(file, request->payload, request->count);
+            return handleRead(file, request->count, response);
+        }
+        case REQUEST_CLOSE:
+            return handleClose(server, client, fd);
+        case REQUEST_LIST:
+            return handleList(server, user, response);
+        default:
+            return "01";
+    }
+}
+
 int handleRequest(struct Server *server, struct Client *client, const struct Request *request)
 {
-    const struct Identity *user = lookupIdentity(server->policy, client->fingerprint);
-    if (!user)
-        return -1;
-
     static const char *const operations[] = {
         [REQUEST_LIST] = "LI", [REQUEST_OPEN] = "OP", [REQUEST_READ] = "RE",
         [REQUEST_WRITE] = "WR", [REQUEST_CLOSE] = "CL"
     };
     if ((unsigned)request->type >= sizeof(operations) / sizeof(*operations) ||
-        !operations[request->type])
+        !operations[request->type] || request->filename_len > MAX_FILENAME_BYTES)
         return -1;
 
-    const struct OpenFile *file = NULL;
-    char filename[MAX_FILENAME_BYTES + 1];
-    char name[2 * MAX_FILENAME_BYTES + 1] = "";
-    int allowed = 1;
-    if (request->type == REQUEST_OPEN)
-    {
-        if (request->filename_len > MAX_FILENAME_BYTES)
-            return -1;
-        memcpy(filename, request->filename, request->filename_len);
-        filename[request->filename_len] = '\0';
-        unsigned int required = request->mode == 'W' ? PERM_WRITE : PERM_READ;
-        allowed = (filePermissions(server->policy, user, filename) & required) != 0;
+    struct TextResponse response = {0};
+    const struct Identity *user = beginRequest(server, client);
+    if (!user)
+        return -1;
+    char username[sizeof(user->name)];
+    strcpy(username, user->name);
+    const char *error = executeRequest(server, client, user, request, &response);
+    endRequest(server);
 
-        /* Hex encode untrusted filename bytes so they cannot forge log lines. */
+    /* No policy or handle references cross into potentially blocking output. */
+    char name[2 * MAX_FILENAME_BYTES + 1] = "";
+    if (request->type == REQUEST_OPEN)
         for (size_t i = 0; i < request->filename_len; i++)
             snprintf(name + 2*i, 3, "%02x", request->filename[i]);
-    }
-    else if (request->type == REQUEST_READ || request->type == REQUEST_WRITE)
-    {
-        file = findOpenFile(client, request->client_fd);
-        unsigned int required = request->type == REQUEST_WRITE ? PERM_WRITE : PERM_READ;
-        if (file)
-        {
-            allowed = (filePermissions(server->policy, user, file->filename) & required) != 0;
-            if (allowed && server->policy->per_file)
-            {
-                struct stat st;
-                allowed = fstat(file->system_fd, &st) == 0 && st.st_nlink == 1;
-            }
-        }
-        else
-        {
-            /* Preserve the reader role's unconditional denial of writes. */
-            allowed = required != PERM_WRITE || user->role == WRITER;
-        }
-    }
-
-    fprintf(stderr, "user=%s op=%s fd=%d name_hex=%s access=%s\n", user->name,
+    fprintf(stderr, "user=%s op=%s fd=%d name_hex=%s access=%s\n", username,
             operations[request->type], request->client_fd, name,
-            allowed ? "allowed" : "denied");
-    if (!allowed)
-        return sendError(client->tls, "15");
-    if (!file && (request->type == REQUEST_READ || request->type == REQUEST_WRITE))
-        return sendError(client->tls, "12");
+            error && !strcmp(error, "15") ? "denied" : "allowed");
 
-    switch (request->type)
+    if (error)
+        return sendError(client->tls, error);
+    if (request->type == REQUEST_READ || request->type == REQUEST_LIST)
     {
-        case REQUEST_OPEN:
-            return handleOpen(server, client, request->mode, request->client_fd, filename);
-        case REQUEST_READ:
-            return handleRead(client, file, request->count);
-        case REQUEST_WRITE:
-            return handleWrite(client, file, request->payload, request->count);
-        case REQUEST_CLOSE:
-            return handleClose(server, client, request->client_fd);
-        case REQUEST_LIST:
-            return handleList(server, client, user);
-        default:
-            return -1;
+        int result = sendText(client->tls, response.data, response.length);
+        free(response.data);
+        return result;
     }
+    return sendOk(client->tls);
 }

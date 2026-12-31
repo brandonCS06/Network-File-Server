@@ -3,6 +3,8 @@
 
 #include "config.h"
 
+#define MAX_IDENTITY_NAME 64
+
 enum Permission { PERM_NONE = 0, PERM_READ = 1, PERM_WRITE = 2 };
 enum Role { READER, WRITER };
 
@@ -11,12 +13,12 @@ struct FilePermission;
 struct Identity {
     unsigned char fingerprint[FINGERPRINT_BYTES];
     enum Role role;
-    char name[65];
+    char name[MAX_IDENTITY_NAME + 1];
     struct FilePermission *files;
     struct Identity *next;
 };
 
-/* Immutable from startup until all workers have exited. */
+/* Each loaded policy is immutable. Reload replaces the entire object. */
 struct Policy {
     int per_file;
     struct Identity *users;

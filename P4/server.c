@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +44,103 @@ void unlockServer(struct Server *server)
     {
         fprintf(stderr, "pthread_mutex_unlock: %s\n", strerror(err));
         abort();
+    }
+}
+
+static void waitForPolicyLocked(struct Server *server)
+{
+    while (server->reload_pending)
+        if (pthread_cond_wait(&server->policy_changed, &server->state_mutex) != 0)
+            abort();
+}
+
+/* Writer preference: once a replacement is ready, even pipelined requests
+ * must wait. Workers still perform independent file I/O concurrently. */
+const struct Identity *beginRequest(struct Server *server, struct Client *client)
+{
+    lockServer(server);
+    waitForPolicyLocked(server);
+    const struct Identity *user = client->authenticated
+        ? lookupIdentity(server->policy, client->fingerprint) : NULL;
+    if (user)
+        server->active_requests++;
+    unlockServer(server);
+    return user;
+}
+
+void endRequest(struct Server *server)
+{
+    lockServer(server);
+    if (--server->active_requests == 0 && server->reload_pending)
+        pthread_cond_broadcast(&server->policy_changed);
+    unlockServer(server);
+}
+
+static void installPolicy(struct Server *server, struct Policy *replacement)
+{
+    lockServer(server);
+    server->reload_pending = 1;
+    while (server->active_requests)
+        if (pthread_cond_wait(&server->policy_changed, &server->state_mutex) != 0)
+            abort();
+
+    struct Policy *old = server->policy;
+    for (struct Client *client = server->clients; client; client = client->next)
+    {
+        if (!client->authenticated)
+            continue;  /* Pending handshakes check the policy at admission. */
+        const struct Identity *user = lookupIdentity(replacement, client->fingerprint);
+        if (user)
+            revokeClientFilesLocked(server, client, replacement, user);
+        else
+        {
+            /* Block buffered frames permanently, even if the fingerprint is
+             * restored on another reload before this worker exits. */
+            client->authenticated = 0;
+            cleanupClientFilesLocked(server, client);
+            shutdown(client->socket_fd, SHUT_RDWR);
+        }
+    }
+    server->policy = replacement;
+    server->reload_pending = 0;
+    pthread_cond_broadcast(&server->policy_changed);
+    unlockServer(server);
+    freePolicy(old);
+}
+
+static void *reloadWorker(void *arg)
+{
+    struct Server *server = arg;
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGHUP);
+    unsigned long generation = 1;
+    for (;;)
+    {
+        int signo;
+        int err = sigwait(&signals, &signo);
+        if (err == EINTR)
+            continue;
+        if (err)
+        {
+            fprintf(stderr, "sigwait: %s\n", strerror(err));
+            abort();
+        }
+        lockServer(server);
+        int stopping = server->stopping;
+        unlockServer(server);
+        if (stopping)
+            return NULL;
+
+        /* Parse and validate off the request path. A failure changes nothing. */
+        struct Policy *replacement = loadPolicy(server->policy_path);
+        if (replacement)
+        {
+            installPolicy(server, replacement);
+            generation++;
+        }
+        fprintf(stderr, "event=policy_reload generation=%lu result=%s\n",
+                generation, replacement ? "success" : "failed");
     }
 }
 
@@ -129,16 +227,26 @@ static void *clientWorker(void *arg)
     free(work);
 
     // Process requests until disconnect or error
-    const struct Identity *user = NULL;
+    char username[MAX_IDENTITY_NAME + 1] = "";
     client->tls = SSL_new(server->ctx);
     if (client->tls && SSL_set_fd(client->tls, client->socket_fd) &&
         acceptTLS(client->tls, client->receive_deadline) == 0 &&
         peerFingerprint(client->tls, client->fingerprint) == 0)
-        user = lookupIdentity(server->policy, client->fingerprint);
-
-    if (user)
     {
-        fprintf(stderr, "auth=accepted user=%s\n", user->name);
+        lockServer(server);
+        waitForPolicyLocked(server);
+        const struct Identity *user = lookupIdentity(server->policy, client->fingerprint);
+        if (user)
+        {
+            client->authenticated = 1;
+            strcpy(username, user->name);
+        }
+        unlockServer(server);
+    }
+
+    if (*username)
+    {
+        fprintf(stderr, "auth=accepted user=%s\n", username);
         client->receive_deadline = monotonicMilliseconds() + IDLE_TIMEOUT_MS;
         if (handleClient(server, client) < 0)
             fprintf(stderr, "Client connection ended with an error\n");
@@ -204,92 +312,55 @@ static void stopAndWaitForWorkers(struct Server *server)
 }
 
 int runServer(unsigned short port, const char *directory, SSL_CTX *ctx,
-              const struct Policy *policy)
+              const char *policy_path)
 {
-    struct Server server = {.ctx = ctx, .policy = policy, .listen_fd = -1, .root_fd = -1};
-
-    //initialize mutex
-    int err = pthread_mutex_init(&server.state_mutex,NULL);
-
-    if(err != 0)
-    {
-        fprintf(stderr,"pthread_mutex_init: %s\n", strerror(err));
+    struct Server server = {.ctx = ctx, .policy_path = policy_path,
+                            .listen_fd = -1, .root_fd = -1};
+    server.policy = loadPolicy(policy_path);
+    if (!server.policy)
         return EXIT_FAILURE;
-    }
-
-    err = pthread_cond_init(&server.workers_finished, NULL);
-    if(err != 0 )
-    {
-        fprintf(stderr,"pthread_cond_init: %s\n", strerror(err));
-        pthread_mutex_destroy(&server.state_mutex);
-        return EXIT_FAILURE;
-    }
 
     pthread_attr_t detached_attr;
-
+    pthread_t reload_thread;
+    int err = pthread_mutex_init(&server.state_mutex, NULL);
+    if (err)
+        goto free_policy;
+    err = pthread_cond_init(&server.workers_finished, NULL);
+    if (err)
+        goto destroy_mutex;
+    err = pthread_cond_init(&server.policy_changed, NULL);
+    if (err)
+        goto destroy_workers_cond;
     err = pthread_attr_init(&detached_attr);
+    if (err)
+        goto destroy_policy_cond;
+    err = pthread_attr_setdetachstate(&detached_attr, PTHREAD_CREATE_DETACHED);
+    if (err)
+        goto destroy_attr;
 
-    if (err != 0)
-    {
-        fprintf(stderr, "pthread_attr_init: %s\n",strerror(err));
-
-        pthread_cond_destroy(&server.workers_finished);
-        pthread_mutex_destroy(&server.state_mutex);
-
-        return EXIT_FAILURE;
-    }
-
-    err = pthread_attr_setdetachstate(&detached_attr,PTHREAD_CREATE_DETACHED);
-
-    if (err != 0)
-    {
-        fprintf(stderr, "pthread_attr_setdetachstate: %s\n",strerror(err));
-
-        pthread_attr_destroy(&detached_attr);
-        pthread_cond_destroy(&server.workers_finished);
-        pthread_mutex_destroy(&server.state_mutex);
-
-        return EXIT_FAILURE;
-    }
-
-    /* Pin the served directory for every subsequent filesystem operation. */
     server.root_fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (server.root_fd < 0)
     {
         perror("open served directory");
-        pthread_attr_destroy(&detached_attr);
-        pthread_cond_destroy(&server.workers_finished);
-        pthread_mutex_destroy(&server.state_mutex);
-        return EXIT_FAILURE;
+        goto destroy_attr;
     }
-
-    // Set up the listening socket
     server.listen_fd = setupListeningSocket(port);
-
     if (server.listen_fd < 0)
-    {
-        close(server.root_fd);
-        pthread_attr_destroy(&detached_attr);
-        pthread_cond_destroy(&server.workers_finished);
-        pthread_mutex_destroy(&server.state_mutex);
-
-        return EXIT_FAILURE;
-    }
+        goto close_root;
+    err = pthread_create(&reload_thread, NULL, reloadWorker, &server);
+    if (err)
+        goto close_listener;
 
     // Print server information
     printf("Server listening on port %d, serving directory: %s\n", (int)port, directory);
     fflush(stdout);
 
     // Main loop to accept and handle clients
-    int status = EXIT_SUCCESS;
     while (1)
     {
         int accepted_fd = acceptClient(server.listen_fd);
         if (accepted_fd < 0)
-        {
-            status = EXIT_FAILURE;
             break;
-        }
 
         /* Only this thread admits workers; workers only release slots. */
         lockServer(&server);
@@ -374,19 +445,29 @@ int runServer(unsigned short port, const char *directory, SSL_CTX *ctx,
         // Do not access or free them from main.
     }
 
-    // No longer accept new connections
+    lockServer(&server);
+    server.stopping = 1;
+    unlockServer(&server);
+    if (pthread_kill(reload_thread, SIGHUP) || pthread_join(reload_thread, NULL))
+        abort();
+
+close_listener:
     close(server.listen_fd);
-
-    // Wake and wait for existing client workers
     stopAndWaitForWorkers(&server);
+close_root:
     close(server.root_fd);
-
-    // No more threads will be created
+destroy_attr:
     pthread_attr_destroy(&detached_attr);
-
-    // No worker accesses these synchronization objects anymore
+destroy_policy_cond:
+    pthread_cond_destroy(&server.policy_changed);
+destroy_workers_cond:
     pthread_cond_destroy(&server.workers_finished);
+destroy_mutex:
     pthread_mutex_destroy(&server.state_mutex);
-
-    return status;
+free_policy:
+    if (err)
+        fprintf(stderr, "Server thread setup: %s\n", strerror(err));
+    freePolicy(server.policy);
+    /* The accept loop only exits on a fatal error. */
+    return EXIT_FAILURE;
 }

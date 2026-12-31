@@ -38,6 +38,7 @@ test: nfsd nfsd_test_timeouts test-protocol
 	$(PYTHON) concurrency_tests.py ./nfsd
 	$(PYTHON) hardening_tests.py ./nfsd ./nfsd_test_timeouts
 	$(PYTHON) authorization_tests.py ./nfsd
+	$(PYTHON) revocation_tests.py ./nfsd
 
 clean:
 	rm -f nfsd nfsd_test_timeouts protocol_tests nfsd_asan nfsd_tsan

@@ -1,12 +1,13 @@
 #define _POSIX_C_SOURCE 200809L
 #include "server.h"
 #include "access.h"
-#include "policy.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 
 /* Program entry point: command-line validation and process-wide setup. */
@@ -68,14 +69,21 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    /* All threads inherit the mask. Only the reload thread consumes SIGHUP. */
+    sigset_t reload;
+    sigemptyset(&reload);
+    sigaddset(&reload, SIGHUP);
+    int err = pthread_sigmask(SIG_BLOCK, &reload, NULL);
+    if (err || signal(SIGHUP, SIG_DFL) == SIG_ERR)
+    {
+        fprintf(stderr, "SIGHUP setup: %s\n", strerror(err ? err : errno));
+        return EXIT_FAILURE;
+    }
+
     SSL_CTX *ctx = createServerTLS(argv[3], argv[4], argv[5]);
     if (!ctx)
         return EXIT_FAILURE;
-    struct Policy *policy = loadPolicy(argv[6]);
-    int result = EXIT_FAILURE;
-    if (policy)
-        result = runServer(port, directory, ctx, policy);
-    freePolicy(policy);
+    int result = runServer(port, directory, ctx, argv[6]);
     SSL_CTX_free(ctx);
     return result;
 }

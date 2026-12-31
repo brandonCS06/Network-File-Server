@@ -1,4 +1,4 @@
-# CS 214 — Project IV: Network File Service
+# Network File Service
 
 ## Authors
 Brandon Le
@@ -18,7 +18,7 @@ executable; each header describes the interface used by other modules.
 | Module | Responsibility |
 | --- | --- |
 | [nfsd.c](./nfsd.c) | Entry point, command-line validation, and process-wide signal setup |
-| [server.c](./server.c) / [server.h](./server.h) | Listening socket, client admission, worker lifetime, and shutdown |
+| [server.c](./server.c) / [server.h](./server.h) | Client admission, worker lifetime, policy reloads, session revocation, and shutdown |
 | [client.c](./client.c) / [client.h](./client.h) | Per-client receive buffer, request deadlines, and ordered request processing |
 | [protocol.c](./protocol.c) / [protocol.h](./protocol.h) | Frame extraction, request validation, and parsed request types |
 | [net_io.c](./net_io.c) / [net_io.h](./net_io.h) | Monotonic deadlines, socket waits, and complete protocol responses |
@@ -34,6 +34,7 @@ executable; each header describes the interface used by other modules.
 - [concurrency_tests.py](./concurrency_tests.py) — Concurrency and stress tests
 - [hardening_tests.py](./hardening_tests.py) — Confinement, resource limits, and timeout tests
 - [authorization_tests.py](./authorization_tests.py) — Version 2 policy and per-file access tests
+- [revocation_tests.py](./revocation_tests.py) — Live reload, handle revocation, and session removal tests
 
 ### Where to start reading
 
@@ -146,13 +147,45 @@ Hard links retain the existing reader/writer exclusion rules.
 
 To migrate, add the version header, prefix every identity line with `user `,
 and add explicit grants. Keep the policy outside the served directory.
-**Restart the server to apply policy changes or certificate replacements.**
-The running process holds an immutable policy. It logs authentication and
-authorization decisions to stderr, with open filenames encoded in hex.
+The server logs authentication and authorization decisions to stderr, with
+open filenames encoded in hex.
 
 The server creates a listening TCP socket on the specified port and processes incoming client connections. The directory argument determines where files are read and written.
 
 The server continues running and accepting connections until terminated or a fatal server error occurs.
+
+### Live policy reload and revocation
+
+Write the complete replacement policy alongside the original file, outside the
+served directory. Replace it atomically and send `SIGHUP` to the running
+server. In this example `$server_pid` is the PID of that `nfsd` instance.
+
+```bash
+mv access.conf.new access.conf && kill -HUP "$server_pid"
+```
+
+**Check stderr for the reload result.** A successful first reload logs
+`event=policy_reload generation=2 result=success`. A missing, empty, or
+invalid policy logs `result=failed` and preserves the previous generation,
+sessions, and handles. Both policy formats require at least one identity.
+To suspend all file access, retain the version 2 users and remove all grants.
+Wait for each result before sending another signal.
+
+- Removing a grant or downgrading a role closes handles that lost their
+  required permission and releases their claims, even for idle clients.
+  Other handles keep their positions. A role downgrade must also remove any
+  grants incompatible with the new role.
+- Reads and writes on a revoked descriptor return `ER|15|`. A client may
+  close it or reuse the number in a new successful open. Restoring a grant
+  does not reopen an old handle. Each connection remembers up to 32 revoked
+  numbers separately from its live file limit. Older entries fall back to
+  normal unknown-descriptor handling.
+- Removing or replacing a client fingerprint disconnects all of its sessions.
+  New connections need a listed fingerprint. Changing the server certificate,
+  private key, or trusted CA still requires a restart.
+- A successful reload waits for active filesystem operations to finish.
+  Already prepared responses may still arrive. Completed writes are retained.
+  Later operations, including buffered requests, use the new policy.
 
 ## Design
 
@@ -160,7 +193,7 @@ The server continues running and accepting connections until terminated or a fat
 
 The implementation uses three main structures:
 
-**Server:** Stores the listening socket, pinned directory descriptor, linked list of active clients, mutex, condition variable, active-worker count, and global open-file count. The startup function receives the port, directory path, TLS context and immutable policy.
+**Server:** Stores the listening socket, pinned directory descriptor, linked list of active clients, mutex, condition variables, active-worker count, and global open-file count. The startup function receives the port, directory path, TLS context and policy path.
 
 **Client:** Stores the TLS session, verified certificate fingerprint, nonblocking socket descriptor, bounded receive buffer, receive deadline, and linked list and count of open files.
 
@@ -179,7 +212,13 @@ The main thread continuously accepts incoming connections. When a client connect
 
 Each worker handles requests from its assigned client until the connection closes or an error occurs. This allows multiple clients to communicate with the server independently.
 
-A shared mutex (`pthread_mutex_t`) protects access to the server's shared client and open-file state.
+A dedicated thread waits for `SIGHUP` with `sigwait()` and parses a replacement
+policy while workers keep serving requests. The shared mutex protects client
+and file state, policy publication, and the active request count. Once a
+replacement is ready, a condition variable pauses new operations and
+authentication decisions until active operations finish, claims are
+reconciled, and the new policy is installed. Each operation releases its
+policy reference before logging or sending the response.
 
 Each worker owns its client's receive buffer and sequential file operations.
 Client-list changes, file-claim changes, and shared counters use the mutex.
@@ -275,8 +314,8 @@ A timeout closes the connection and releases its file claims. A partial response
 
 ## Testing Strategy
 
-Testing uses a standalone C parser suite and four Python 3 integration suites covering
-single-client functionality, concurrency, hardening, and authorization. The integration scripts
+Testing uses a standalone C parser suite and five Python 3 integration suites covering
+single-client functionality, concurrency, hardening, authorization, and revocation. The integration scripts
 exercise the executable over TCP and do not depend on its internal module layout.
 
 The integration suites use standard-library Python modules and [test_tls.py](./test_tls.py) to generate ephemeral certificates with the OpenSSL CLI. They automatically create temporary directories and files, select a local TCP port, launch `nfsd` as a subprocess, and clean up afterward.
@@ -372,6 +411,16 @@ python3 authorization_tests.py ./nfsd
 
 These tests use temporary client certificates and version 2 policies. They check filtered listings, independent read and write grants, denied creation and truncation, handle reuse, exact names, hard links, and invalid policies.
 
+### Live revocation tests
+
+```bash
+python3 revocation_tests.py ./nfsd
+```
+
+These tests replace the policy and signal a running server. They check
+rollback on invalid input, idle claims, role changes, certificate rotation,
+descriptor reuse, stalled responses, concurrent listings, and pipelined writes.
+
 ## Error Handling
 
 The implementation uses the error codes defined in the handout.
@@ -382,7 +431,7 @@ The implementation uses the error codes defined in the handout.
 - `12` — File descriptor is not open
 - `13` — File is open for reading and cannot be opened for writing
 - `14` — File is open for writing and cannot be opened again
-- `15` — Permission denied by role, file grant, or version 2 link restrictions
+- `15` — Permission denied by role, file grant, handle revocation, or version 2 link restrictions
 
 Errors are communicated to clients using `ER|code|`.
 

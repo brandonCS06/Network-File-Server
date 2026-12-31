@@ -4,6 +4,8 @@
 struct Server;
 struct Client;
 struct Request;
+struct Identity;
+struct Policy;
 
 /*
  * Execute a parsed request and send its response. Called by the owning
@@ -15,5 +17,9 @@ int handleRequest(struct Server *server, struct Client *client,
 
 /* Release all client file claims; caller MUST hold state_mutex. */
 void cleanupClientFilesLocked(struct Server *server, struct Client *client);
+
+/* Reload only, under state_mutex after draining all active requests. */
+void revokeClientFilesLocked(struct Server *server, struct Client *client,
+                             const struct Policy *replacement, const struct Identity *user);
 
 #endif

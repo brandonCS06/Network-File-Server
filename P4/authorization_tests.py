@@ -26,7 +26,7 @@ allow writer rw new
 """
 
 
-class AuthorizationTests(unittest.TestCase):
+class PolicyServer(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="nfsd-acl-")
         self.addCleanup(temp.cleanup)
@@ -44,11 +44,11 @@ class AuthorizationTests(unittest.TestCase):
         self.addCleanup(client.close)
         return client
 
-    def start(self, grants=GRANTS):
-        self.policy.write_text(USERS + grants)
-        log = tempfile.TemporaryFile()
+    def start(self, grants=GRANTS, users=USERS):
+        self.policy.write_text(users + grants)
+        self.log = log = tempfile.TemporaryFile()
         self.addCleanup(log.close)
-        server = subprocess.Popen(self.command, stdout=subprocess.DEVNULL, stderr=log)
+        self.server = server = subprocess.Popen(self.command, stdout=subprocess.DEVNULL, stderr=log)
         self.addCleanup(server.wait, timeout=3)
         self.addCleanup(server.terminate)
         for _ in range(200):
@@ -61,6 +61,8 @@ class AuthorizationTests(unittest.TestCase):
                 time.sleep(0.01)
         self.fail("Server did not start")
 
+
+class AuthorizationTests(PolicyServer):
     def test_listings_and_conflicts_are_per_identity(self):
         writer = self.start()
         reader = self.connect("reader")
