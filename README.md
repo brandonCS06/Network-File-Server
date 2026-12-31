@@ -59,23 +59,26 @@ Headers expose only the functions needed across module boundaries.
 
 ## Compilation and Execution
 
-From the P4 directory, you can compile using:
+The server requires a C compiler, pthreads and OpenSSL 3 development headers.
+On macOS, the Makefile detects Homebrew's `openssl@3` automatically.
+If needed, install it with `brew install openssl@3`. On Ubuntu, install
+`libssl-dev`. The integration tests also require the OpenSSL CLI.
+
+Build and test from the repository root with these commands.
 
 ```bash
+cd P4
 make
+make test
 ```
 
-The build compiles all server modules together. Both source and header changes
-trigger a rebuild. The executable name and command-line arguments are unchanged.
-
-To launch the server:
+To launch the server, supply the TLS credentials and access policy described
+in the [P4 README](./P4/README). Keep these files outside the served directory.
 
 ```bash
 mkdir -p files
-./nfsd 15000 files
+./nfsd 15000 files server.pem server.key client-ca.pem access.conf
 ```
-
-The server accepts exactly two command-line arguments: a port number between 1 and 65535 and a path to an existing directory.
 
 The server creates a listening TCP socket on the specified port and processes incoming client connections. The directory argument determines where files are read and written.
 

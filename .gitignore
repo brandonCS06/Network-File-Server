@@ -4,6 +4,7 @@
 /P4/protocol_tests
 /P4/nfsd_asan
 /P4/nfsd_tsan
+/P4/*.dSYM/
 *.o
 
 # Python caches and local environments

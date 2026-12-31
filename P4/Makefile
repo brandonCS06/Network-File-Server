@@ -2,6 +2,18 @@ CC = gcc
 CFLAGS = -Wall -Wextra -g -pthread
 PYTHON ?= python3
 
+ifeq ($(shell uname -s),Darwin)
+# macOS hides O_NOFOLLOW when only POSIX interfaces are requested.
+CPPFLAGS += -D_DARWIN_C_SOURCE
+OPENSSL_PREFIX := $(shell brew --prefix openssl@3 2>/dev/null)
+endif
+
+ifneq ($(OPENSSL_PREFIX),)
+CPPFLAGS += -I"$(OPENSSL_PREFIX)/include"
+LDFLAGS += -L"$(OPENSSL_PREFIX)/lib"
+test: export PATH := $(OPENSSL_PREFIX)/bin:$(PATH)
+endif
+
 LDLIBS += -lssl -lcrypto
 SOURCES = access.c nfsd.c server.c client.c protocol.c net_io.c file_ops.c
 HEADERS = access.h server.h server_internal.h client.h protocol.h net_io.h file_ops.h config.h

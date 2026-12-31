@@ -60,7 +60,10 @@ Headers expose only the functions needed across module boundaries.
 ## Compilation and Execution
 
 Build with a C compiler, pthreads and OpenSSL 3 development headers
-(Ubuntu: `libssl-dev`). Integration tests also use the OpenSSL CLI.
+(`libssl-dev` on Ubuntu). Integration tests also use the OpenSSL CLI.
+On macOS, run `brew install openssl@3` if needed. The Makefile detects
+Homebrew's installation automatically. For a custom installation, use
+`make OPENSSL_PREFIX=/path/to/openssl` and pass the same setting to `make test`.
 
 ```bash
 make
